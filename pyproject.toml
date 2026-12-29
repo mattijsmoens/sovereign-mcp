@@ -55,7 +55,6 @@ audit = ["mcp>=1.29"]
 
 [project.scripts]
 sovereign-mcp-sidecar = "sovereign_mcp.sidecar:main"
-sovereign-mcp-audit = "sovereign_mcp.audit:main"
 
 [project.urls]
 Homepage = "https://github.com/mattijsmoens/sovereign-mcp"

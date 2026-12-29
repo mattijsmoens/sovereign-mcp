@@ -287,6 +287,11 @@ class ToolUpdater:
                 )
                 analysis.requires_manual_approval = True
 
+        for key in ("approval_thresholds", "rate_limits", "allowed_domains", "verification_source"):
+            if v1_definition.get(key) != v2_definition.get(key):
+                analysis.changes.append(f"Review changes to {key}")
+                analysis.requires_manual_approval = True
+
         for field in set(v2_vc) - set(v1_vc):
             analysis.changes.append(f"Value constraints ADDED for '{field}'")
 
@@ -458,8 +463,7 @@ class ToolUpdater:
                 "value_constraints": tool.VALUE_CONSTRAINTS,
                 "approval_thresholds": tool.APPROVAL_THRESHOLDS,
                 "rate_limits": getattr(tool, 'RATE_LIMITS', None),
-                "allowed_domains": getattr(tool, 'ALLOWED_DOMAINS', None),
-                "definition_hash": getattr(tool, 'DEFINITION_HASH', None),
+                "allowed_domains": list(tool.ALLOWED_DOMAINS) or None,
             }
 
         self._rollback_snapshots[snapshot_id] = {
@@ -504,7 +508,14 @@ class ToolUpdater:
             f"aggregate hash {snapshot['aggregate_hash'][:16]}..."
         )
 
-        return copy.deepcopy(snapshot["definitions"])
+        restored = copy.deepcopy(snapshot["definitions"])
+        from sovereign_mcp.tool_registry import ToolRegistry
+        registry = ToolRegistry()
+        for definition in restored.values():
+            registry.register_tool(**definition)
+        if registry.freeze().aggregate_hash != snapshot["aggregate_hash"]:
+            raise ValueError("Rollback does not reproduce the original registry")
+        return restored
 
     def get_update_history(self, tool_name=None, limit=50):
         """

@@ -16,6 +16,9 @@ import time
 import logging
 from sovereign_mcp.schema_validator import SchemaValidator
 from sovereign_mcp.permission_checker import PermissionChecker
+from sovereign_mcp.value_constraints import ValueConstraintChecker
+from sovereign_mcp.rate_limiter import RateLimiter
+from sovereign_mcp.domain_checker import DomainChecker
 from sovereign_mcp.deception_detector import DeceptionDetector
 from sovereign_mcp.pii_detector import PIIDetector
 from sovereign_mcp.content_safety import ContentSafety
@@ -46,7 +49,7 @@ class OutputGate:
                  input_sanitizer=None, incident_responder=None,
                  social_engineering_detector=None,
                  scan_output_for_anti_patterns=False,
-                 pii_policy="block"):
+                 pii_policy="block", require_permissions=False):
         """
         Args:
             pii_policy: What to do when PII is found in a tool's output.
@@ -77,10 +80,13 @@ class OutputGate:
         """
         self._registry = frozen_registry
         self._consensus = consensus_verifier
-        self._value_checker = value_checker
+        self._value_checker = value_checker if value_checker is not None else ValueConstraintChecker()
+        if type(require_permissions) is not bool:
+            raise ValueError("require_permissions must be a boolean")
+        self._require_permissions = require_permissions
         self._approval_checker = approval_checker
         self._audit_log = audit_log
-        self._rate_limiter = rate_limiter
+        self._rate_limiter = rate_limiter if rate_limiter is not None else RateLimiter()
         self._consensus_cache = consensus_cache
         self._identity_checker = identity_checker
         self._domain_checker = domain_checker
@@ -93,8 +99,15 @@ class OutputGate:
                 f"pii_policy must be 'block', 'warn' or 'off'. Got: {pii_policy}")
         self._pii_policy = pii_policy
 
+    def _domain_checks(self, tool):
+        if self._domain_checker is not None:
+            yield self._domain_checker
+        if tool.ALLOWED_DOMAINS:
+            yield DomainChecker(whitelist=tool.ALLOWED_DOMAINS)
+
     def _verify_input_side(self, tool_name, input_params, identity_id,
-                           identity_token, action, target, start, layers_passed):
+                           identity_token, action, target, start, layers_passed,
+                           pre_dispatch=False, approval_id=None):
         """Run every check that can be made BEFORE the tool executes.
 
         Registration, quarantine, rate limit, integrity, identity,
@@ -132,27 +145,6 @@ class OutputGate:
             )
             return result
 
-        # --- Rate Limit Check (Check 8) ---
-        if self._rate_limiter:
-            rate_config = getattr(tool, 'RATE_LIMITS', None)
-            if rate_config:
-                rl_passed, rl_reason = self._rate_limiter.check(
-                    tool_name,
-                    max_per_minute=rate_config.get('max_per_minute'),
-                    max_per_hour=rate_config.get('max_per_hour'),
-                )
-                if not rl_passed:
-                    elapsed = (time.time() - start) * 1000
-                    result = GateResult(
-                        accepted=False,
-                        layer="rate_limit",
-                        reason=rl_reason,
-                        latency_ms=elapsed,
-                        layers_passed=layers_passed,
-                    )
-                    self._log_incident(tool_name, result, "MEDIUM")
-                    return result
-
         # Verify tool integrity (hash check)
         valid, reason = self._registry.verify_tool_integrity(tool_name)
         if not valid:
@@ -177,14 +169,16 @@ class OutputGate:
         # --- Check 9: Caller Identity ---
         # Previously the checker was stored on the instance and never called,
         # so configuring one bought nothing while looking like authentication.
-        if self._identity_checker:
-            if identity_id is None:
+        if self._identity_checker is not None:
+            if not isinstance(identity_id, str) or not identity_id:
                 return _decline(
                     "identity",
                     "An identity_checker is configured but no identity_id was "
                     "supplied. Declining rather than skipping authentication.",
                     "CRITICAL",
                 )
+            if not isinstance(identity_token, str) or not identity_token:
+                return _decline("identity", "Missing identity token.", "CRITICAL")
             id_ok, id_reason = self._identity_checker.verify(
                 identity_id, identity_token or "", tool_name
             )
@@ -217,7 +211,7 @@ class OutputGate:
             in_clean, in_detections = DeceptionDetector.scan_dict(input_params)
             if not in_clean:
                 summary = ", ".join(
-                    f"{d['category']}:'{d['match']}'" for d in in_detections[:3]
+                    str(d["category"]) for d in in_detections[:3]
                 )
                 return _decline(
                     "input_deception",
@@ -247,7 +241,10 @@ class OutputGate:
             layers_passed.append("INPUT")
 
         # --- Step 3: Permission Check ---
-        if action is not None and target is not None:
+        if (self._require_permissions or (pre_dispatch and tool.ALLOWED_TARGETS)
+                or action is not None or target is not None):
+            if not isinstance(action, str) or not action.strip() or not isinstance(target, str) or not target.strip():
+                return _decline("permissions", "Action and target are both required.", "HIGH")
             perm_ok, perm_reason = PermissionChecker.check(
                 tool_name, action, target, self._registry
             )
@@ -255,8 +252,14 @@ class OutputGate:
                 return _decline("permissions", perm_reason, "HIGH")
             layers_passed.append("PERM")
 
+        if input_params is not None:
+            for checker in self._domain_checks(tool):
+                if not checker.check_dict(input_params)[0]:
+                    return _decline("domain_check", "Restricted domain in input.", "HIGH")
+                layers_passed.append("INPUT_DOMAIN")
+
         # --- Value Constraint Check (Countermeasure 1) ---
-        if self._value_checker and input_params is not None and tool.VALUE_CONSTRAINTS:
+        if input_params is not None and tool.VALUE_CONSTRAINTS:
             vc_passed, vc_reason = self._value_checker.check(
                 input_params, tool.VALUE_CONSTRAINTS
             )
@@ -272,10 +275,59 @@ class OutputGate:
                 self._log_incident(tool_name, result, "HIGH")
                 return result
 
+        if pre_dispatch:
+            if not self._scan_output_for_anti_patterns and isinstance(input_params, dict):
+                clean, found = AntiPatternDetector.scan_dict(input_params, tool_name)
+                if not clean:
+                    summary = ", ".join(item["category"] for item in found[:3])
+                    return _decline("anti_patterns", f"AI anti-pattern detected: {summary}", "HIGH")
+                layers_passed.append("AP")
+            if self._social_engineering_detector is not None:
+                # The detector receives only the arguments, never the trusted context.
+                try:
+                    review = self._social_engineering_detector.scan(canonical_dumps(input_params))
+                except Exception:
+                    return _decline("social_engineering", "Input review unavailable.", "HIGH")
+                if review.safe is not True:
+                    return _decline("social_engineering", "Input review declined.", "HIGH")
+                layers_passed.append("SE")
+
+        # Authorize side effects only before dispatch. Rechecking an output
+        # must not consume a second approval or a second rate allowance.
+        if pre_dispatch:
+            if tool.APPROVAL_THRESHOLDS:
+                if self._approval_checker is None:
+                    return _decline("human_approval", "No human approval checker configured.", "HIGH")
+                try:
+                    granted, reason, ticket = self._approval_checker.check(
+                        input_params, tool.APPROVAL_THRESHOLDS,
+                        context={"tool": tool_name, "definition": tool.DEFINITION_HASH,
+                                 "identity": identity_id, "action": action, "target": target},
+                        approval_id=approval_id,
+                    )
+                except Exception:
+                    return _decline("human_approval", "Approval check unavailable.", "HIGH")
+                if granted is not True:
+                    if ticket:
+                        return GateResult(accepted=False, layer="human_approval", reason=reason,
+                                          latency_ms=(time.time() - start) * 1000,
+                                          layers_passed=layers_passed, approval_id=ticket)
+                    return _decline("human_approval", reason, "HIGH")
+                layers_passed.append("APPROVAL")
+            elif approval_id is not None:
+                return _decline("human_approval", "Unexpected approval ID.", "HIGH")
+            if tool.RATE_LIMITS:
+                try:
+                    ok, reason = self._rate_limiter.check(tool_name, **tool.RATE_LIMITS)
+                except Exception:
+                    return _decline("rate_limit", "Rate limiter unavailable.", "HIGH")
+                if ok is not True:
+                    return _decline("rate_limit", reason, "MEDIUM")
+                layers_passed.append("RATE_LIMIT")
         return None
 
     def verify_call(self, tool_name, input_params=None, identity_id=None,
-                    identity_token=None, action=None, target=None):
+                    identity_token=None, action=None, target=None, approval_id=None):
         """Verify a tool call BEFORE executing it.
 
         Runs the input-side half of the chain. Use this to decide whether a
@@ -289,9 +341,12 @@ class OutputGate:
         """
         start = time.time()
         layers_passed = []
+        if input_params is None:
+            input_params = {}
         declined = self._verify_input_side(tool_name, input_params, identity_id,
                                            identity_token, action, target,
-                                           start, layers_passed)
+                                           start, layers_passed, pre_dispatch=True,
+                                           approval_id=approval_id)
         if declined is not None:
             return declined
         return GateResult(
@@ -304,9 +359,10 @@ class OutputGate:
 
     def verify(self, tool_name, tool_output, input_params=None,
                identity_id=None, identity_token=None,
-               action=None, target=None):
+               action=None, target=None, display_text=None):
         """
-        Run the full verification chain over a tool call and its output.
+        Check output and repeat the supplied, non-consuming input checks.
+        This result cannot authorize dispatch. Call verify_call before execution.
 
         Args:
             tool_name: Name of the MCP tool that produced the output.
@@ -380,7 +436,7 @@ class OutputGate:
             if not is_clean:
                 elapsed = (time.time() - start) * 1000
                 ap_summary = ", ".join(
-                    f"{d['category']}:'{d['match']}'" for d in ap_detections[:3]
+                    str(d["category"]) for d in ap_detections[:3]
                 )
                 result = GateResult(
                     accepted=False,
@@ -394,12 +450,17 @@ class OutputGate:
                 return result
             layers_passed.append("AP")
 
+        # MCP can return machine-readable data and distinct text for display.
+        # Apply content checks to both. Keep the output schema and model
+        # comparison scoped to the structured document.
+        visible = ({"structured": tool_output, "display": display_text}
+                   if display_text else tool_output)
         # --- Layer B: Deception Detection ---
-        is_clean, detections = DeceptionDetector.scan_dict(tool_output)
+        is_clean, detections = DeceptionDetector.scan_dict(visible)
         if not is_clean:
             elapsed = (time.time() - start) * 1000
             detection_summary = ", ".join(
-                f"{d['category']}:'{d['match']}'" for d in detections[:3]
+                str(d["category"]) for d in detections[:3]
             )
             result = GateResult(
                 accepted=False,
@@ -414,7 +475,7 @@ class OutputGate:
         layers_passed.append("B")
 
         # --- PII Detection (Check 4) ---
-        pii_clean, pii_detections = PIIDetector.scan_dict(tool_output)
+        pii_clean, pii_detections = PIIDetector.scan_dict(visible)
         if not pii_clean and self._pii_policy == "warn":
             logger.warning(
                 "PII in output of '%s' (allowed by pii_policy='warn'): %s",
@@ -440,10 +501,10 @@ class OutputGate:
             )
             self._log_incident(tool_name, result, "HIGH")
             return result
-        layers_passed.append("PII")
+        layers_passed.append({"block": "PII", "warn": "PII_warn", "off": "PII_disabled"}[self._pii_policy])
 
         # --- Content Safety (Check 10) ---
-        cs_safe, cs_detections = ContentSafety.scan_dict(tool_output)
+        cs_safe, cs_detections = ContentSafety.scan_dict(visible)
         if not cs_safe:
             elapsed = (time.time() - start) * 1000
             cs_summary = ", ".join(
@@ -461,31 +522,9 @@ class OutputGate:
             return result
         layers_passed.append("SAFETY")
 
-        # --- Social Engineering Detection (LLM Consensus, Optional) ---
-        # Runs AFTER deterministic layers to avoid expensive LLM calls
-        # on inputs that schema/deception/PII/content checks already block.
-        if self._social_engineering_detector and input_params is not None:
-            text_to_scan = " ".join(
-                str(v) for v in input_params.values() if isinstance(v, str)
-            )
-            if text_to_scan.strip():
-                se_result = self._social_engineering_detector.scan(text_to_scan)
-                if not se_result.safe:
-                    elapsed = (time.time() - start) * 1000
-                    result = GateResult(
-                        accepted=False,
-                        layer="social_engineering",
-                        reason=se_result.reason,
-                        latency_ms=elapsed,
-                        layers_passed=layers_passed,
-                    )
-                    self._log_incident(tool_name, result, "HIGH")
-                    return result
-                layers_passed.append("SE")
-
         # --- Domain Check (Check 5) ---
-        if self._domain_checker:
-            dom_allowed, dom_violations = self._domain_checker.check_dict(tool_output)
+        for checker in self._domain_checks(tool):
+            dom_allowed, dom_violations = checker.check_dict(visible)
             if not dom_allowed:
                 elapsed = (time.time() - start) * 1000
                 dom_summary = ", ".join(
@@ -506,7 +545,7 @@ class OutputGate:
         if self._consensus and tool.RISK_LEVEL != "LOW":
             # Check consensus cache first (Phase 9 optimization)
             cached = None
-            if self._consensus_cache and input_params:
+            if self._consensus_cache and input_params and tool.VERIFICATION_SOURCE is None:
                 cached = self._consensus_cache.get(tool_name, input_params, tool_output)
 
             if cached:
@@ -526,7 +565,7 @@ class OutputGate:
             else:
                 # Run full consensus verification
                 verification_source = None
-                if tool.VERIFICATION_SOURCE:
+                if tool.VERIFICATION_SOURCE is not None:
                     # Independent source verification (Countermeasure 2)
                     verification_source = tool.VERIFICATION_SOURCE
 
@@ -536,7 +575,7 @@ class OutputGate:
                 )
 
                 # Cache the result for future calls
-                if self._consensus_cache and input_params:
+                if self._consensus_cache and input_params and tool.VERIFICATION_SOURCE is None:
                     self._consensus_cache.put(
                         tool_name, input_params, tool_output, consensus_result
                     )
@@ -590,7 +629,7 @@ class OutputGate:
         result = GateResult(
             accepted=True,
             layer="all_passed",
-            reason="All verification layers passed.",
+            reason="Configured output checks passed.",
             latency_ms=elapsed,
             layers_passed=layers_passed,
         )
@@ -646,7 +685,7 @@ class OutputGate:
         """Log a verification failure to the audit log and incident responder."""
         logger.warning(
             f"[OutputGate] DECLINED: {tool_name} at {result.layer}. "
-            f"Severity: {severity}. Reason: {result.reason}"
+            f"Severity: {severity}."
         )
         if self._audit_log:
             self._audit_log.log_incident(
@@ -672,10 +711,10 @@ class OutputGate:
 class GateResult:
     """Result of the four-layer verification. Immutable after creation."""
     __slots__ = ('accepted', 'layer', 'reason', 'latency_ms',
-                 'layers_passed', 'detections', 'consensus', '_initialized')
+                 'layers_passed', 'detections', 'consensus', 'approval_id', '_initialized')
 
     def __init__(self, accepted, layer, reason, latency_ms,
-                 layers_passed=None, detections=None, consensus=None):
+                 layers_passed=None, detections=None, consensus=None, approval_id=None):
         object.__setattr__(self, 'accepted', accepted)
         object.__setattr__(self, 'layer', layer)
         object.__setattr__(self, 'reason', reason)
@@ -683,6 +722,7 @@ class GateResult:
         object.__setattr__(self, 'layers_passed', layers_passed or [])
         object.__setattr__(self, 'detections', detections or [])
         object.__setattr__(self, 'consensus', consensus)
+        object.__setattr__(self, 'approval_id', approval_id)
         object.__setattr__(self, '_initialized', True)
 
     def __setattr__(self, name, value):
@@ -705,6 +745,8 @@ class GateResult:
             "latency_ms": round(self.latency_ms, 1),
             "layers_passed": self.layers_passed,
         }
+        if self.approval_id:
+            result["approval_id"] = self.approval_id
         if self.consensus:
             result["consensus"] = self.consensus.to_dict()
         return result

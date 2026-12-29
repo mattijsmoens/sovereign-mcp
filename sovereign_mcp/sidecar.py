@@ -43,9 +43,6 @@ except ImportError:
     )
     sys.exit(1)
 
-# Skip integrity check for sidecar (it verifies on import anyway)
-os.environ.setdefault("SOVEREIGN_MCP_SKIP_INTEGRITY", "1")
-
 from sovereign_mcp import __version__
 from sovereign_mcp.input_filter import InputFilter
 from sovereign_mcp.deception_detector import DeceptionDetector
@@ -96,6 +93,8 @@ def health():
         "status": "ok",
         "version": __version__,
         "uptime_seconds": round(time.time() - _start_time, 1),
+        "social_engineering_configured": _se_detector is not None,
+        "verify_output_scope": "request_schema_only",
         "modules": [
             "InputFilter",
             "DeceptionDetector",
@@ -192,7 +191,7 @@ def verify_output(req: SchemaRequest):
     return ScanResult(
         safe=is_valid,
         reason=reason,
-        details={"data": req.data},
+        details={"scope": "request_schema_only"},
         latency_ms=ms,
     )
 
@@ -227,7 +226,8 @@ def scan_social_engineering(req: TextRequest):
     """Scan text for social engineering using LLM dual-model consensus."""
     if _se_detector is None:
         return ScanResult(
-            safe=True,
+            safe=False,
+            details={"status": "unavailable"},
             reason="LLM social engineering detection not configured (optional). "
                    "Call configure_social_engineering() with two model providers to enable.",
             latency_ms=0.0,

@@ -10,11 +10,13 @@ After freeze(), no more tools can be registered. The registry itself
 becomes immutable. This is Phase 1 of the architecture.
 """
 
+import copy
+from types import MappingProxyType
 import hashlib
 import hmac
 import json
 import logging
-from sovereign_mcp.frozen_namespace import freeze_tool_definition, compute_hash
+from sovereign_mcp.frozen_namespace import freeze_tool_definition, compute_hash, effective_definition
 
 logger = logging.getLogger(__name__)
 
@@ -55,7 +57,8 @@ class ToolRegistry:
     def register_tool(self, name, description, input_schema, output_schema,
                       capabilities=None, allowed_targets=None,
                       risk_level="HIGH", verification_source=None,
-                      value_constraints=None, approval_thresholds=None):
+                      value_constraints=None, approval_thresholds=None, rate_limits=None,
+                      allowed_domains=None):
         """
         Register a tool definition in the staging area.
 
@@ -70,6 +73,7 @@ class ToolRegistry:
             verification_source: Independent data source for Model B.
             value_constraints: Frozen numeric limits per parameter.
             approval_thresholds: Human-in-the-loop thresholds.
+            rate_limits: Maximum accepted calls per minute and/or hour.
 
         Raises:
             RuntimeError: If registry is already frozen.
@@ -95,7 +99,11 @@ class ToolRegistry:
             "verification_source": verification_source,
             "value_constraints": value_constraints,
             "approval_thresholds": approval_thresholds,
+            "rate_limits": rate_limits,
+            "allowed_domains": allowed_domains,
         }
+        self._staging[name] = {k: v if callable(v) else copy.deepcopy(v)
+                               for k, v in self._staging[name].items()}
         logger.info(f"[ToolRegistry] Tool '{name}' staged for registration.")
 
     def freeze(self):
@@ -154,11 +162,17 @@ class FrozenRegistry:
     __setattr__/__delattr__ to prevent mutation after initialization.
     """
 
-    __slots__ = ("_tools", "_aggregate_hash", "_tool_names", "_init_done")
+    __slots__ = ("_tools", "_aggregate_hash", "_tool_names", "_init_done", "_sources", "_digests")
 
     def __init__(self, frozen_tools, aggregate_hash):
         # Use object.__setattr__ during init to bypass our frozen __setattr__
-        object.__setattr__(self, "_tools", dict(frozen_tools))
+        object.__setattr__(self, "_tools", MappingProxyType(dict(frozen_tools)))
+        object.__setattr__(self, "_sources", MappingProxyType({
+            k: v.VERIFICATION_SOURCE for k, v in frozen_tools.items() if callable(v.VERIFICATION_SOURCE)
+        }))
+        object.__setattr__(self, "_digests", MappingProxyType({
+            k: v.DEFINITION_HASH for k, v in frozen_tools.items()
+        }))
         object.__setattr__(self, "_aggregate_hash", aggregate_hash)
         object.__setattr__(self, "_tool_names", tuple(sorted(frozen_tools.keys())))
         object.__setattr__(self, "_init_done", True)
@@ -224,16 +238,17 @@ class FrozenRegistry:
             tuple: (is_valid: bool, reason: str)
         """
         tool = self.get_tool(name)
-        recomputed = compute_hash(tool.CANONICAL_JSON)
-        # Use constant-time comparison to prevent timing attacks
-        if hmac.compare_digest(recomputed, tool.DEFINITION_HASH):
-            return True, f"Tool '{name}' integrity verified."
-        else:
-            return False, (
-                f"INTEGRITY VIOLATION: Tool '{name}' hash mismatch. "
-                f"Expected: {tool.DEFINITION_HASH[:16]}... "
-                f"Got: {recomputed[:16]}..."
-            )
+        try:
+            actual = effective_definition(tool)
+            if (tool.TOOL_NAME == name
+                    and actual == tool.CANONICAL_JSON
+                    and hmac.compare_digest(compute_hash(actual), self._digests[name])
+                    and hmac.compare_digest(tool.DEFINITION_HASH, self._digests[name])
+                    and (name not in self._sources or self._sources[name] is tool.VERIFICATION_SOURCE)):
+                return True, f"Tool '{name}' integrity verified."
+        except (AttributeError, TypeError, ValueError, RecursionError):
+            pass
+        return False, f"INTEGRITY VIOLATION: Tool '{name}' definition mismatch."
 
     def verify_all_integrity(self):
         """

@@ -10,6 +10,8 @@ If the operator is unavailable, nothing happens. Fail-safe.
 """
 
 import time
+import json
+from dataclasses import dataclass
 import math
 import uuid
 import logging
@@ -34,151 +36,106 @@ class HumanApprovalChecker:
         self.__pending = {}  # request_id -> PendingApproval
         self._lock = threading.Lock()
 
-    def check(self, params, approval_thresholds):
-        """
-        Check if parameters require human approval.
+    def check(self, params, approval_thresholds, *, context=None, approval_id=None):
+        """Pause for human review or consume permission for this exact request.
 
-        Args:
-            params: Dict of parameter name -> value.
-            approval_thresholds: Dict from FrozenNamespace with:
-                - auto_approve_max: maximum value for auto-approval
-                - timeout_seconds: how long to wait for human response
-                - timeout_default: what to do on timeout ("DECLINE")
-
-        Returns:
-            tuple: (auto_approved: bool, reason: str, pending_id: str or None)
-                auto_approved=True: action can proceed automatically
-                auto_approved=False: action requires human approval (pending_id set)
-                                     OR value exceeds hard limit
+        The trusted caller supplies the approval ID after a human decision.
+        Never take one from the model's arguments.
         """
-        # M-11: Proactively clean up expired pending requests (prevents memory leak)
         self._sweep_expired()
-
+        if not isinstance(params, dict):
+            return False, "Approval checks need input parameters.", None
         if not approval_thresholds:
-            return True, "No approval thresholds defined.", None
+            return (False, "Unexpected approval ID.", None) if approval_id is not None else (
+                True, "No approval thresholds defined.", None)
 
-        for param_name, thresholds in approval_thresholds.items():
-            if param_name not in params:
-                continue
+        reasons, timeouts = [], []
+        for field, conditions in approval_thresholds.items():
+            value = params.get(field)
+            if type(value) not in (int, float) or not math.isfinite(value):
+                return False, f"Approval field '{field}' is not a valid finite number.", None
+            limit = conditions.get("auto_approve_max")
+            if limit is None or value > limit:
+                reasons.append(field)
+                timeouts.append(conditions.get("timeout_seconds", 300))
 
-            value = params[param_name]
-            if not isinstance(value, (int, float)) or isinstance(value, bool):
-                continue
+        if not reasons:
+            return (False, "Unexpected approval ID.", None) if approval_id is not None else (
+                True, "All values within auto-approve thresholds.", None)
 
-            # Reject NaN and Infinity — NaN > auto_max is always False,
-            # meaning NaN would silently auto-approve any amount.
-            if math.isnan(value) or math.isinf(value):
-                return False, (
-                    f"Human approval rejected: '{param_name}' = {value} "
-                    f"is not a valid finite number."
-                ), None
+        try:
+            request = json.dumps({"params": params, "thresholds": approval_thresholds,
+                                  "context": context, "fields": reasons},
+                                 sort_keys=True, allow_nan=False, separators=(",", ":"))
+        except (ValueError, TypeError, RecursionError):
+            return False, "Approval requires a JSON request.", None
 
-            auto_max = thresholds.get("auto_approve_max")
-            if auto_max is None:
-                # Missing auto_approve_max — fail-safe: require approval for any value
-                logger.warning(
-                    f"[HumanApproval] No auto_approve_max for '{param_name}' — "
-                    f"requiring approval (fail-safe)."
-                )
-                auto_max = -1  # Force all positive values to require approval
-            if value > auto_max:
-                # Above threshold — needs human approval
-                timeout = thresholds.get("timeout_seconds", 300)
-                pending_id = f"approval_{param_name}_{uuid.uuid4().hex}"
+        with self._lock:
+            now = time.monotonic()
+            if approval_id is not None:
+                pending = self.__pending.get(approval_id) if isinstance(approval_id, str) else None
+                if not pending or pending.expires_at <= now or not pending.approved:
+                    return False, "Approval missing, unresolved, expired or consumed.", None
+                if pending.request != request:
+                    return False, "Approval is bound to another request.", None
+                del self.__pending[approval_id]
+                return True, "Human approval consumed.", None
 
-                with self._lock:
-                    self.__pending[pending_id] = PendingApproval(
-                        param_name=param_name,
-                        value=value,
-                        threshold=auto_max,
-                        timeout_seconds=timeout,
-                        created_at=time.time(),
-                    )
+            pending_id = "approval_" + uuid.uuid4().hex
+            self.__pending[pending_id] = PendingApproval(request, now + min(timeouts))
+        return False, "Human approval required before execution.", pending_id
 
-                logger.info(
-                    f"[HumanApproval] PAUSED: {param_name}={value} exceeds "
-                    f"auto_approve_max={auto_max}. Pending: {pending_id}. "
-                    f"Timeout: {timeout}s"
-                )
-                return False, (
-                    f"Human approval required: '{param_name}' = {value} "
-                    f"exceeds auto-approve threshold of {auto_max}. "
-                    f"Pending approval ID: {pending_id}"
-                ), pending_id
-
-        return True, "All values within auto-approve thresholds.", None
+    def pending_requests(self):
+        """Return copies to a trusted reviewer. Tool parameters may contain sensitive data."""
+        self._sweep_expired()
+        with self._lock:
+            return {key: json.loads(item.request) for key, item in self.__pending.items()
+                    if not item.approved}
 
     def approve(self, pending_id):
-        """Approve a pending request. Returns (approved: bool, reason: str)."""
+        """Approve once. A matching call must still consume the grant before expiry."""
         with self._lock:
-            pending = self.__pending.pop(pending_id, None)
-            if not pending:
-                return False, f"Pending request '{pending_id}' not found."
-
-            elapsed = time.time() - pending.created_at
-            if elapsed > pending.timeout_seconds:
-                return False, (
-                    f"Approval timeout: {elapsed:.0f}s elapsed, "
-                    f"limit was {pending.timeout_seconds}s. Auto-DECLINED."
-                )
-
-            logger.info(f"[HumanApproval] APPROVED: {pending_id}")
+            pending = self.__pending.get(pending_id)
+            if not pending or pending.approved:
+                return False, "Request missing or already approved."
+            if time.monotonic() >= pending.expires_at:
+                del self.__pending[pending_id]
+                return False, "Approval timeout. Auto-declined."
+            pending.approved = True
             return True, "Approved by human operator."
 
     def deny(self, pending_id):
-        """Deny a pending request."""
+        """Deny a request or revoke an unconsumed grant."""
         with self._lock:
-            pending = self.__pending.pop(pending_id, None)
-            if not pending:
-                return False, f"Pending request '{pending_id}' not found."
-            logger.info(f"[HumanApproval] DENIED: {pending_id}")
+            if self.__pending.pop(pending_id, None) is None:
+                return False, "Request not found."
             return True, "Denied by human operator."
 
     def check_timeout(self, pending_id):
-        """Check if a pending request has timed out (fail-safe: DECLINE).
-
-        Returns:
-            tuple: (timed_out: bool, reason: str, was_already_resolved: bool)
-        """
+        """Return (expired or resolved, reason, already resolved)."""
         with self._lock:
             pending = self.__pending.get(pending_id)
             if not pending:
                 return True, "Request already resolved.", True
-
-            elapsed = time.time() - pending.created_at
-            if elapsed > pending.timeout_seconds:
-                self.__pending.pop(pending_id, None)
-                logger.warning(
-                    f"[HumanApproval] TIMEOUT: {pending_id}. "
-                    f"Auto-DECLINED (fail-safe default deny)."
-                )
-                return True, "Timeout expired. Auto-DECLINED (fail-safe).", False
-            return False, f"Still pending. {pending.timeout_seconds - elapsed:.0f}s remaining.", False
-
+            remaining = pending.expires_at - time.monotonic()
+            if remaining <= 0:
+                del self.__pending[pending_id]
+                return True, "Timeout expired. Auto-DECLINED.", False
+            if pending.approved:
+                return True, "Request approved.", True
+            return False, f"Still pending. {remaining:.0f}s remaining.", False
 
     def _sweep_expired(self):
-        """M-11/M-12: Proactively remove expired pending requests."""
-        now = time.time()
+        now = time.monotonic()
         with self._lock:
-            expired_ids = [
-                pid for pid, p in self.__pending.items()
-                if (now - p.created_at) > p.timeout_seconds
-            ]
-            for pid in expired_ids:
-                del self.__pending[pid]
-            if expired_ids:
-                logger.debug(
-                    f"[HumanApproval] Swept {len(expired_ids)} expired pending requests."
-                )
+            expired = [key for key, item in self.__pending.items() if item.expires_at <= now]
+            for key in expired:
+                del self.__pending[key]
 
 
+@dataclass
 class PendingApproval:
-    """Tracks a pending human approval request. Uses __slots__ for safety."""
-    __slots__ = ('param_name', 'value', 'threshold', 'timeout_seconds', 'created_at')
-
-    def __init__(self, param_name, value, threshold, timeout_seconds, created_at):
-        self.param_name = param_name
-        self.value = value
-        self.threshold = threshold
-        self.timeout_seconds = timeout_seconds
-        self.created_at = created_at
+    """Canonical JSON prevents changes to a request after it was submitted."""
+    request: str
+    expires_at: float
+    approved: bool = False

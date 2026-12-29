@@ -159,7 +159,7 @@ class SchemaValidator:
         # Numeric constraints (exclude booleans — bool is subclass of int)
         if isinstance(value, (int, float)) and not isinstance(value, bool):
             # Reject NaN and Infinity — NaN comparisons always return False
-            if math.isnan(value) or math.isinf(value):
+            if isinstance(value, float) and not math.isfinite(value):
                 return False, f"Field '{name}': value {value} is not a valid finite number"
             min_val = field_def.get("min")
             max_val = field_def.get("max")

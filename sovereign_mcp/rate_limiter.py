@@ -47,7 +47,7 @@ class RateLimiter:
         if max_per_minute is None and max_per_hour is None:
             return True, "No rate limits defined."
 
-        now = time.time()
+        now = time.monotonic()
 
         with self._lock:
             if tool_name not in self._calls:
@@ -99,7 +99,7 @@ class RateLimiter:
 
     def get_usage(self, tool_name):
         """Get current usage stats for a tool."""
-        now = time.time()
+        now = time.monotonic()
         with self._lock:
             calls = self._calls.get(tool_name, [])
             last_minute = sum(1 for t in calls if now - t < 60)

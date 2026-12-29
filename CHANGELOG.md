@@ -2,6 +2,14 @@
 
 All notable changes to sovereign-mcp are documented here.
 
+## Unreleased
+
+- Enforce approval thresholds, rate limits and trusted caller context before dispatch. Review complete requests and consume each approval once.
+- Distinguish input refusals from withheld outputs. Check companion text and structured data in the SDK adapter.
+- Validate effective frozen definitions and restore a matching registry from a rollback snapshot. Support independent callable verification sources.
+- Restore Conscience initialization and report unavailable sidecar checks explicitly.
+- Leave the auditor command to its own distribution.
+
 ## [2.0.0] — 2026-08-23
 
 ### Removed

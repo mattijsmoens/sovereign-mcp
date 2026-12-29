@@ -23,7 +23,8 @@ import hashlib
 import json
 import copy
 import logging
-import weakref
+import math
+from types import MappingProxyType
 
 logger = logging.getLogger(__name__)
 
@@ -45,24 +46,16 @@ class FrozenNamespace(type):
     (dict, list) to prevent external mutation of frozen data via reference.
     """
 
-    # L-01: Cache deep copies to avoid O(n) copy on every access.
-    # Since FrozenNamespace is immutable, cached copies are always valid.
-    # We use a WeakKeyDictionary to prevent memory leaks and ID reuse pollution.
-    _deep_copy_cache = weakref.WeakKeyDictionary()
-
     def __getattribute__(cls, key):
         value = super().__getattribute__(key)
-        # Deep-copy mutable containers to prevent reference mutation attacks.
-        # Cache the copy since the source data never changes (immutable class).
-        if isinstance(value, (dict, list)):
-            class_cache = FrozenNamespace._deep_copy_cache.setdefault(cls, {})
-            cached = class_cache.get(key)
-            if cached is not None:
-                # Return a fresh copy of the cached structure (not the cache ref itself)
-                return copy.deepcopy(cached)
-            fresh_copy = copy.deepcopy(value)
-            class_cache[key] = fresh_copy
-            return copy.deepcopy(fresh_copy)
+        if key == "__dict__":
+            # A mapping proxy alone still exposes mutable nested containers.
+            return MappingProxyType({
+                k: copy.deepcopy(v) if isinstance(v, (dict, list, set)) else v
+                for k, v in value.items()
+            })
+        if isinstance(value, (dict, list, set)):
+            return copy.deepcopy(value)
         return value
 
     def __setattr__(cls, key, value):
@@ -95,10 +88,64 @@ class FrozenNamespace(type):
         )
 
 
+def _source_description(source):
+    if not callable(source):
+        return source
+    # Describe the callback without serializing source code, environment or
+    # credentials. The registry separately retains the callable identity.
+    return {"callback": getattr(source, "__qualname__", type(source).__qualname__),
+            "module": getattr(source, "__module__", type(source).__module__)}
+
+
+def _validate_controls(schema, rates, thresholds):
+    if not isinstance(rates, dict) or set(rates) - {"max_per_minute", "max_per_hour"}:
+        raise ValueError("Expected max_per_minute and/or max_per_hour")
+    if any(type(n) is not int or n <= 0 for n in rates.values()):
+        raise ValueError("Rate limits must be positive integers")
+    if not isinstance(thresholds, dict):
+        raise ValueError("Approval thresholds must map input names to conditions")
+    for field, config in thresholds.items():
+        if field not in schema or not isinstance(config, dict):
+            raise ValueError("Approval thresholds must refer to an input field")
+        if set(config) - {"auto_approve_max", "timeout_seconds", "timeout_default"}:
+            raise ValueError("Unknown approval threshold option")
+        if config.get("timeout_default", "DECLINE") != "DECLINE":
+            raise ValueError("Expired approvals must decline")
+        for key in ("auto_approve_max", "timeout_seconds"):
+            if key in config:
+                n = config[key]
+                if type(n) not in (int, float) or not math.isfinite(n):
+                    raise ValueError("Approval limits must be finite numbers")
+                if key == "timeout_seconds" and n <= 0:
+                    raise ValueError("Approval timeout must be positive")
+
+
+def _canonical_definition(fields):
+    data = {k.lower(): v for k, v in fields.items()}
+    data["name"] = data.pop("tool_name")
+    data["verification_source"] = _source_description(data["verification_source"])
+    if not data["allowed_domains"]:
+        data.pop("allowed_domains")
+    if not data["rate_limits"]:
+        # Preserve the digest of definitions with no rate policy.
+        data.pop("rate_limits")
+    return json.dumps(data, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def effective_definition(tool):
+    """Serialize the live fields used at enforcement time."""
+    return _canonical_definition({key: getattr(tool, key) for key in (
+        "TOOL_NAME", "DESCRIPTION", "INPUT_SCHEMA", "OUTPUT_SCHEMA", "CAPABILITIES",
+        "ALLOWED_TARGETS", "RISK_LEVEL", "VERIFICATION_SOURCE", "VALUE_CONSTRAINTS",
+        "APPROVAL_THRESHOLDS", "RATE_LIMITS", "ALLOWED_DOMAINS",
+    )})
+
+
 def freeze_tool_definition(name, description, input_schema, output_schema,
                            capabilities=None, allowed_targets=None,
                            risk_level="HIGH", verification_source=None,
-                           value_constraints=None, approval_thresholds=None):
+                           value_constraints=None, approval_thresholds=None, rate_limits=None,
+                           allowed_domains=None):
     """
     Create a frozen tool definition as a FrozenNamespace class.
 
@@ -116,6 +163,7 @@ def freeze_tool_definition(name, description, input_schema, output_schema,
         verification_source: Independent verification source for Model B.
         value_constraints: Dict of frozen numeric limits per action parameter.
         approval_thresholds: Dict of human-in-the-loop thresholds.
+        rate_limits: Optional max_per_minute and max_per_hour integer limits.
 
     Returns:
         A FrozenNamespace class with all fields frozen and hash-sealed.
@@ -148,23 +196,15 @@ def freeze_tool_definition(name, description, input_schema, output_schema,
     frozen_capabilities = tuple(capabilities) if capabilities else ()
     frozen_targets = tuple(allowed_targets) if allowed_targets else ()
     frozen_value_constraints = copy.deepcopy(value_constraints) if value_constraints else {}
-    frozen_approval_thresholds = copy.deepcopy(approval_thresholds) if approval_thresholds else {}
-
-    # Compute SHA-256 hash over canonical representation
-    canonical_data = {
-        "name": name,
-        "description": description,
-        "input_schema": frozen_input_schema,
-        "output_schema": frozen_output_schema,
-        "capabilities": list(frozen_capabilities),
-        "allowed_targets": list(frozen_targets),
-        "risk_level": risk_level,
-        "verification_source": verification_source,
-        "value_constraints": frozen_value_constraints,
-        "approval_thresholds": frozen_approval_thresholds,
-    }
-    canonical_json = json.dumps(canonical_data, sort_keys=True, separators=(",", ":"))
-    definition_hash = hashlib.sha256(canonical_json.encode("utf-8")).hexdigest()
+    frozen_approval_thresholds = copy.deepcopy(approval_thresholds) if approval_thresholds is not None else {}
+    frozen_rates = copy.deepcopy(rate_limits) if rate_limits is not None else {}
+    _validate_controls(frozen_input_schema, frozen_rates, frozen_approval_thresholds)
+    if allowed_domains is not None and (
+            not isinstance(allowed_domains, (list, tuple)) or not allowed_domains
+            or any(not isinstance(domain, str) or not domain.strip() for domain in allowed_domains)):
+        raise ValueError("Supply a nonempty list of domain patterns or None")
+    if not callable(verification_source):
+        verification_source = copy.deepcopy(verification_source)
 
     # Create the frozen class dynamically
     attrs = {
@@ -178,9 +218,15 @@ def freeze_tool_definition(name, description, input_schema, output_schema,
         "VERIFICATION_SOURCE": verification_source,
         "VALUE_CONSTRAINTS": frozen_value_constraints,
         "APPROVAL_THRESHOLDS": frozen_approval_thresholds,
-        "DEFINITION_HASH": definition_hash,
-        "CANONICAL_JSON": canonical_json,
+        "RATE_LIMITS": frozen_rates,
+        "ALLOWED_DOMAINS": tuple(allowed_domains or ()),
     }
+    canonical_json = _canonical_definition(attrs)
+    definition_hash = compute_hash(canonical_json)
+    attrs["DEFINITION_HASH"] = definition_hash
+    attrs["CANONICAL_JSON"] = canonical_json
+    if callable(verification_source):
+        attrs["VERIFICATION_SOURCE"] = staticmethod(verification_source)
 
     frozen_class = FrozenNamespace(f"FrozenTool_{name}", (), attrs)
 

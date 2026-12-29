@@ -95,15 +95,11 @@ If a field is missing from the definition (e.g., no `output_schema` provided), i
 
 This file manages the lifecycle of tool definitions from registration through freezing. It contains two classes: `ToolRegistry` (mutable staging area) and `FrozenRegistry` (immutable production registry).
 
-### `ToolRegistry` — The Mutable Staging Area
+### `ToolRegistry` staging
 
-`ToolRegistry` is where tool definitions live before they're frozen. You call `register()` to add a tool, providing its name, description, schemas, capabilities, allowed targets, risk level, and other metadata.
+Call `register_tool(name, description, input_schema, output_schema, capabilities=None, allowed_targets=None, risk_level="HIGH", verification_source=None, value_constraints=None, approval_thresholds=None, rate_limits=None, allowed_domains=None)`. Mutable inputs are copied. The field maps use the supported internal schema subset. A callback source is registered by reference. Keep its implementation and upstream under your control.
 
-**`register(name, description, input_schema, output_schema, capabilities, allowed_targets, risk_level, verification_source, value_constraints, approval_thresholds, rate_limits, allowed_domains)`** — This method accepts all the fields that define a tool's identity and security profile. It validates that `name` is a non-empty string, that `capabilities` is a list, and that `risk_level` is one of `"LOW"`, `"MEDIUM"`, or `"HIGH"` (defaulting to `"HIGH"` — fail-safe). The definition is stored as a plain dict in `self._tools[name]`.
-
-**`freeze()`** — This is the point of no return. It iterates over every registered tool definition, calls `freeze_tool_definition()` from `frozen_namespace.py` to convert each one into an immutable `FrozenNamespace` class, and collects them all into a `FrozenRegistry`. It also computes an **aggregate hash** — a SHA-256 hash of all individual tool definition hashes concatenated together (in sorted order by tool name). This aggregate hash is the fingerprint of the entire registry. If any single tool definition changes, the aggregate hash changes.
-
-After `freeze()` is called, the `ToolRegistry` marks itself as frozen and refuses any further registrations.
+`freeze()` validates settings and returns a registry. A rate policy accepts positive integer `max_per_minute` and `max_per_hour`. A per-tool domain list screens URL strings detected in arguments and outputs. Enforce actual destination and network policy independently.
 
 ### `FrozenRegistry` — The Immutable Production Registry
 
@@ -219,8 +215,8 @@ Part of the 13 Audit Checks (Check 4). Scans tool output for personally identifi
 - **API keys/tokens** — Generic `api_key=`, `access_token=`, `Bearer` tokens
 - **AWS access keys** — AKIA/ABIA/ACCA/ASIA followed by 16 uppercase chars
 - **Passwords** — Key-value pairs like `password=`, `passwd:`, `pwd=`
-- **Private keys** — PEM markers (`-----BEGIN RSA PRIVATE KEY-----`, `-----BEGIN EC PRIVATE KEY-----`)
-- **Database connection strings** — `mongodb://`, `postgres://`, `mysql://`, `redis://`
+- **Private keys** are recognized by PEM header markers.
+- **Database connection strings** are checked for recognized database URL schemes.
 - **JWT tokens** — Base64url-encoded three-part tokens starting with `eyJ`
 
 ### Sensitivity Levels
@@ -349,36 +345,13 @@ Immutable (same `__slots__` + `object.__setattr__` pattern, with `__delattr__` o
 
 ## 12. Output Gate
 
-**File:** `sovereign_mcp/output_gate.py` (447 lines)
+Use `gate.verify_call(name, input_params, identity_id=None, identity_token=None, action=None, target=None, approval_id=None)` before dispatch. Any configured identity checker requires valid caller context. A target policy or `require_permissions=True` requires both action and target. Domain and value constraints, optional social review, human approval and rate controls run before permission is granted.
 
-The Output Gate is the **central orchestrator** of the entire verification chain. Every tool output passes through this single class, which executes all checks in a fixed order and produces an immutable `GateResult`. This is the "one gate" through which everything flows.
+A pending `GateResult` has `accepted=False`, `layer="human_approval"` and an `approval_id`. Never dispatch on a pending decision. A passing result says nothing about the output.
 
-### `OutputGate` Class
+After dispatch, call `gate.verify(name, output, input_params=..., ...)`. It verifies the returned data and any supplied non-consuming input context. It never consumes another approval or rate allowance. An output refusal cannot undo the original call. Optional `display_text` receives separate screening alongside structured data.
 
-**`__init__(frozen_registry, consensus_verifier, audit_log, incident_responder, rate_limiter, identity_checker, consensus_cache)`** — Takes references to every subsystem. All are optional except `frozen_registry` — this allows flexible deployment (e.g., skip consensus in development).
-
-**`verify(tool_name, tool_output, input_params, caller_identity, caller_token)`** — The main entry point. Executes the following checks **in order**, stopping at the first failure:
-
-1. **Registration check** — Is the tool registered in the frozen registry? If not, immediate decline.
-2. **Quarantine check** — Has the tool been quarantined by the incident responder (due to a previous security incident)? If so, immediate decline.
-3. **Rate limiting** — If the tool's frozen definition includes `RATE_LIMITS` (with `max_per_minute` and/or `max_per_hour`), check with the `RateLimiter`. Over the limit → decline.
-4. **Integrity verification** — Recompute the tool's definition hash and compare to the stored hash. Tampered → decline.
-5. **Value constraints** — Check input parameters against frozen numeric limits (e.g., `amount` ≤ 10000). Exceeded → decline.
-6. **Layer A: Schema Validation** — Validate tool output against the frozen output schema. Invalid → decline.
-7. **Layer B: Deception Detection** — Scan tool output for prompt injection patterns. Detected → decline.
-8. **PII Detection** — Scan for SSNs, credit cards, API keys, etc. Detected → decline.
-9. **Content Safety** — Scan for violent, harmful, or illegal content. Detected → decline.
-10. **Domain Check** — If the tool has `ALLOWED_DOMAINS`, scan output for URLs and verify all domains are allowed. Prohibited domain → decline.
-11. **Layer C: Consensus Verification** — Run dual-model consensus (or check cache). Mismatch → decline.
-12. **Layer D: Behavioral Floor / Hallucination Detection** — (Extensibility point for future checks.)
-
-Each failure triggers `_log_incident()`, which writes to both the `AuditLog` (hash-chained) and the `IncidentResponder` (which may quarantine the tool or send alerts).
-
-### `GateResult`
-
-An immutable result object (same `__slots__` + `object.__setattr__` pattern, with `__delattr__` override). Contains: `accepted` (bool), `tool_name`, `layer` (which layer made the final decision), `reason`, `latency_ms`, `consensus_match` (bool or None), `detections` (list of any findings from scanners).
-
----
+The SDK adapter takes a trusted `call_context(name, args)` resolver. It may return identity, action, target and approval fields. Use an authenticated server context and keep authority outside model arguments. `on_decline="log"` permits execution in monitoring mode.
 
 ## 13. Identity Checker
 
@@ -503,29 +476,9 @@ The constraints come from the frozen tool definition, so even if both consensus 
 
 ## 18. Human Approval
 
-**File:** `sovereign_mcp/human_approval.py` (165 lines)
+Configure a `HumanApprovalChecker` and thresholds for named numeric inputs. The checker holds requests in memory. Reported values must be finite. A missing maximum requires review. The shortest triggered timeout applies.
 
-Countermeasure 3. Above a frozen value threshold, require human approval before execution. Below the threshold, automatic execution with all four verification layers. The timeout defaults to DECLINE (fail-safe).
-
-### `HumanApprovalChecker` Class
-
-**`check(params, approval_thresholds)`** — For each parameter with an approval threshold:
-
-1. **Reject NaN/Infinity** — NaN > auto_max is always False, meaning NaN would silently auto-approve any amount.
-2. If `value > auto_approve_max` → generate a unique `pending_id`, store a `PendingApproval` record, return `(False, reason, pending_id)`.
-3. If no thresholds defined or all values within limits → `(True, reason, None)`.
-
-**`approve(pending_id)`** — Called when a human approves. Checks timeout first — if too much time has passed, returns decline even if the human says "yes" (prevents stale approvals).
-
-**`deny(pending_id)`** — Explicit denial by human.
-
-**`check_timeout(pending_id)`** — Checks if a pending request has expired. Expired requests are auto-DECLINED (fail-safe: if the operator is unavailable, nothing happens).
-
-### `PendingApproval`
-
-Simple data class tracking: `param_name`, `value`, `threshold`, `timeout_seconds`, `created_at`.
-
----
+Review `checker.pending_requests()` through an authenticated administrator interface. Call `checker.approve(id)` or `checker.deny(id)`. Approval alone never dispatches a tool. Submit the same parameters and trusted context to `gate.verify_call(..., approval_id=id)`. The grant is single-use and expires even after approval. Rejection, expiry, a context change or a process restart prevents use.
 
 ## 19. Permission Checker
 
@@ -1037,7 +990,7 @@ Four pre-compiled regex pattern sets:
 
 ### Hash Integrity Seal
 
-**`initialize(data_dir)`** -- On first run, computes SHA-256 of the module's own source file and writes it to a `.conscience_lock` lockfile. On subsequent runs, verifies the current source hash matches the lockfile. Hash mismatch raises `RuntimeError` (fail-closed).
+Conscience compares the current module with its import-time source digest on every evaluation. Initialization is repeatable and uses no writable lockfile.
 
 **`verify_integrity()`** -- Called before every `evaluate_action()`. Uses a 60-second cache TTL to avoid re-reading the file on every call.
 
@@ -1108,7 +1061,7 @@ The sidecar runs as a separate process alongside the MCP server. It's not a midd
 
 ```bash
 pip install sovereign-mcp[sidecar]
-python -m sovereign_mcp.sidecar --port 9090 --host 0.0.0.0 --log-level info
+python -m sovereign_mcp.sidecar --port 9090 --host 127.0.0.1 --log-level info
 ```
 
 The `[sidecar]` extra installs `fastapi` and `uvicorn`. The core `sovereign-mcp` package has **zero external dependencies** — the sidecar deps are strictly optional.

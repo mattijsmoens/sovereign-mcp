@@ -12,11 +12,11 @@
 
 ## What this is
 
-Your MCP server exposes tools to an AI agent. Nothing in the protocol stops a caller from invoking a tool you never registered, passing arguments that violate your own schema, or hiding instructions inside an argument the model will later read back as if you had written them.
+Sovereign MCP records a baseline of tool definitions and lets your application check a request before dispatch. The SDK adapter freezes its discovered catalogue at first use. A manual registry freezes when you call `freeze()`.
 
-SovereignShield freezes your tool definitions at startup and checks every call against that frozen reference — deterministically, and **before the tool runs**.
+A dispatch decision and an output decision happen at different times. An input refusal prevents execution in enforcement mode. An output refusal withholds a result after the tool has already run. Check for side effects before retrying. `on_decline="log"` is observation only.
 
-No model in the request path, no API key, no network call. The same input always produces the same verdict.
+For fixed schema and policy state, local checks are deterministic. Identity, budgets, human decisions, model replies, rate windows and external reference data may change. The library cannot isolate hostile code executing in its own interpreter or guarantee a model's answers are correct. See [the decision flow](#dispatch-and-approval) for the current branch.
 
 ## Install
 
@@ -97,42 +97,11 @@ pip install "sovereign-mcp-gateway[all]"
 sovereign-mcp-gateway --config gateway.json
 ```
 
-It proxies any number of upstream MCP servers, merges their catalogues, and runs every call through policy, this package's verification chain, and a hash-chained audit trail before it reaches the server that would execute it.
+The [gateway](https://github.com/mattijsmoens/sovereign-mcp-gateway) runs pre-dispatch checks and can also check outputs and record decisions. Confirm the active layers in your installed version.
 
-It lives in its own repository — [sovereign-mcp-gateway](https://github.com/mattijsmoens/sovereign-mcp-gateway) — because it is a composition layer over four packages and depends on this one, not the other way round.
+## Audit tooling
 
-## Auditing a server you don't control
-
-The package ships an audit tool. Point it at any MCP server, over the same stdio transport a real client uses:
-
-```bash
-sovereign-mcp-audit -- mcp-server-sqlite --db-path /tmp/scratch.db
-```
-
-It connects as a client, enumerates the tools, classifies each by blast radius, then fires a corpus of malformed and hostile inputs at every field and reports what was **accepted**. Exit code is non-zero when anything was, so it can gate a pipeline.
-
-Run against four published servers:
-
-| Server | Tools | Probes | Accepted | Skipped (writes) |
-| --- | --- | --- | --- | --- |
-| `mcp-server-time` | 2 | 52 | 0 | 0 |
-| `mcp-server-fetch` | 1 | 22 | 0 | 0 |
-| `mcp-server-git` | 12 | 82 | 0 | 9 |
-| `mcp-server-sqlite` | 6 | 15 | **10** | 4 |
-
-Three validate their inputs. The fourth accepts SQL metacharacters, shell metacharacters, NUL bytes, traversal sequences and 10,000-character strings in `describe_table.table_name` — which its source interpolates straight into a query with an f-string.
-
-### Two rules that keep it safe to run
-
-**State-changing tools are not probed by default.** Anything that looks like a write is inventoried and skipped, because a server that does not validate would simply perform the operation with the probe's argument. `--include-writes` opts in, and belongs only on a disposable instance.
-
-**No payload asks a tool to destroy anything.** The corpus is malformed structure and inert text. There is no `DROP TABLE` and no `rm -rf` in it — a test asserts that, so it stays true.
-
-### What a clean run does and does not mean
-
-It means the server rejected a standard corpus. It does not mean the server is secure. The tool reads no source code, so it cannot see the defect class that matters most — a check that is present, is called, and silently does nothing. Every report says so in its own footer.
-
-That is the division of labour: the tool makes the first day mechanical, so the remaining days go to reading implementations and proving each control can actually fail.
+The [auditor](https://github.com/mattijsmoens/sovereign-mcp-audit) is a separate distribution. This package no longer registers its command. Keep any active evaluation confined to isolated systems you own and have permission to test.
 
 ## What runs on every call
 
@@ -173,7 +142,7 @@ gate = OutputGate(frozen_registry, consensus_verifier=..., audit_log=AuditLog("a
 protect(server, gate=gate)
 ```
 
-Not on the official SDK at all? The [sidecar proxy](#sidecar-proxy-language-agnostic-integration) exposes the same chain over REST for servers in any language.
+The [sidecar](#sidecar-proxy-language-agnostic-integration) exposes individual checks over HTTP. It does not intercept tool calls or enforce a frozen registry.
 
 The rest of this document explains the architecture: what is frozen, why freezing is irreversible, and how each layer works.
 
@@ -251,35 +220,30 @@ frozen = registry.freeze()
 # After freeze: no tools can be registered. All definitions are immutable.
 # SHA-256 hashes are computed and sealed. This is the root of trust.
 
-# ── Phase 2: Verify Every Tool Output ─────────────────────
 gate = OutputGate(frozen)
-result = gate.verify("get_weather", {"temperature": 72.5, "condition": "sunny"})
+args = {"city": "London"}
+context = {"action": "read_api", "target": "api.weather.com/current"}
+pre = gate.verify_call("get_weather", args, **context)
+if not pre.accepted:
+    raise PermissionError(pre.layer)
 
-if result.accepted:
-    print("✓ All 4 layers passed. Safe to admit to LLM context.")
-else:
-    print(f"✗ BLOCKED at {result.layer}: {result.reason}")
+# Replace this fixture with one call using exactly the checked arguments.
+response = {"temperature": 12.5, "condition": "sunny"}
+post = gate.verify("get_weather", response, input_params=args, **context)
+if not post.accepted:
+    raise ValueError("Output withheld after dispatch")
 ```
 
----
+## Dispatch and approval
 
-## ⚠️ CRITICAL: The Freeze Is Irreversible
+1. **Freeze the policy.** Supply the actual input and output contracts, capabilities, optional targets, allowed domains, value bounds, rate limits and approval thresholds to `register_tool()`. Freeze the registry and keep the exact version you tested.
+2. **Authorize the request.** Run `verify_call()` and inspect `accepted`. The gate checks inputs, permissions and any configured thresholds before dispatch. Rate windows are process-local. Use a shared limiter for a distributed budget.
+3. **Dispatch only once.** Execute only after acceptance. Bind the execution to the same tool and arguments. The gate never executes an action by itself.
+4. **Review returned data.** Use `verify()` to check the output. This repeats non-consuming checks on supplied arguments. A successful result grants no dispatch rights. Text accompanying structured content also receives content checks in the SDK adapter. Files, images and other binary content require additional controls.
 
-**Once you call `registry.freeze()`, the registry is permanently locked for the lifetime of the process.** This is by design - it is the core security guarantee.
+When using `protect()` or `sovereign_server()`, supply a trusted `call_context(name, arguments)` callback for server-side identity, token, action, target and any authorized approval ID. It may be asynchronous. Take identity from the authenticated session and compute target and action from trusted mappings. Keep credentials and approval IDs out of model arguments. If targets are registered, the preflight requires both a valid action and a target. `require_permissions=True` also enforces that requirement globally.
 
-After freezing:
-- **No new tools can be registered.** `register_tool()` raises `RuntimeError`.
-- **No existing tool definitions can be modified.** `FrozenNamespace.__setattr__` raises `TypeError`.
-- **No attributes can be deleted.** `FrozenNamespace.__delattr__` raises `TypeError`.
-- **No instances can be created.** `FrozenNamespace.__call__` raises `TypeError`.
-- **Schema dicts/lists returned are deep copies** - modifying a returned schema does NOT modify the frozen original.
-- **Even reading a mutable attribute returns a copy**, not a reference. External code cannot mutate internal state.
-
-This is not a policy. This is an **architectural constraint enforced by the Python runtime**. There is no API to unlock, no admin override, no escape hatch. The only way to register new tools is to restart the process with a new freeze cycle.
-
-If you need to add tools dynamically at runtime, use the **sandbox staging pattern**: new tools are discovered and validated in an isolated sandbox, then applied via a controlled process restart (blue-green deployment). See the [Dynamic Tool Registration](#dynamic-tool-registration) section in the architecture doc.
-
----
+Tool metadata is copied on registration. The frozen registry rejects ordinary reassignment, returns copies of mutable fields, and hashes its effective definition at verification. A dynamic verification source records its module and callback name and checks the callback reference in process. Its implementation and returned data remain trusted inputs. Keep callback code under change control. A rollback must reproduce the registry hash. The integrity manifest checks the package files against the included baseline. Distribute that baseline through a trusted channel.
 
 ## The Architecture
 
@@ -365,17 +329,9 @@ result = gate.verify(
 > If an `identity_checker` is configured and `verify()` is called without an
 > `identity_id`, the call is **declined** rather than silently unauthenticated.
 
-### Phase 3: Enforcement (Default Deny)
+### Phase 3. Enforcement
 
-- If ANY check fails at ANY step: **DECLINED**
-- No override path exists
-- No trust score can bypass a failed check
-- No administrator can modify the frozen reference at runtime
-- The frozen reference is the only source of truth
-
-**This is governance by architecture, not by policy.**
-
----
+The default SDK behavior blocks refused calls or withholds rejected outputs. The application decides which controls to configure. Inspect `layers_passed` for skips, including a missing output schema and a disabled or low-risk model check. Optional model and network providers have separate availability and confidentiality requirements.
 
 ## The Four Verification Layers
 
@@ -609,34 +565,32 @@ registry.register_tool(
 
 The verification source is frozen per tool at registration and **cannot be changed at runtime**.
 
-### Countermeasure 3: Human-in-the-Loop Threshold
-
-Above a frozen value threshold, require human approval before execution. Below the threshold, automatic execution with all verification layers.
+### Countermeasure 3. Human approval
 
 ```python
-registry.register_tool(
-    name="send_money",
-    # ...
-    approval_thresholds={
-        "amount": {
-            "auto_approve_max": 10,   # Up to $10: fully automatic
-            "timeout_seconds": 300,    # 5 minutes to respond
-            "timeout_default": "DECLINE",  # Fail-safe: decline on timeout
-        },
-    },
-)
+from sovereign_mcp import HumanApprovalChecker, OutputGate, ToolRegistry
 
-# $5 → auto-approved (all 4 layers still run)
-# $50 → PAUSED → notification → operator approves/denies
-# No response in 5 minutes → auto-DECLINED (fail-safe)
+registry = ToolRegistry()
+registry.register_tool(
+    "print_notes", "Prepare a print job",
+    {"copies": {"type": "integer", "required": True}},
+    {"status": {"type": "string"}},
+    approval_thresholds={"copies": {"auto_approve_max": 3, "timeout_seconds": 300}},
+    rate_limits={"max_per_minute": 4},
+)
+reviews = HumanApprovalChecker()
+gate = OutputGate(registry.freeze(), approval_checker=reviews)
+args = {"copies": 5}
+held = gate.verify_call("print_notes", args)
+assert not held.accepted and held.approval_id
+
+# Only run the following after a trusted reviewer has checked the request.
+assert reviews.approve(held.approval_id)[0]
+authorized = gate.verify_call("print_notes", args, approval_id=held.approval_id)
+assert authorized.accepted
 ```
 
-The threshold is frozen in FrozenNamespace. The agent **cannot raise its own approval limit**. The timeout defaults to **DECLINE**, not APPROVE. If the operator is unavailable, nothing happens. **Fail-safe.**
-
-**Security hardening:**
-- Pending IDs use `uuid.uuid4()` instead of `time.time()` to prevent collisions
-- Thread-safe via `threading.Lock()`
-- NaN/Infinity rejected before threshold comparison
+A configured threshold without a checker blocks dispatch. `pending_requests()` gives an authorized reviewer a copy of the arguments and context. Your application must authenticate the human. Approvals expire, are bound to the policy, tool, parameters, supplied identity and target, and are consumed once. A later rate refusal requires a fresh approval. Pending reviews live in one process. A restart loses them and requires a new request.
 
 ---
 
@@ -821,14 +775,14 @@ Every component in the decision path:
 | `truth_guard.py` | Hallucination detection. Tracks verification tool usage, blocks unverified factual claims. SQLite cache. | ~470 |
 | `conscience.py` | Ethical evaluation engine. Multi-factor harm assessment with configurable thresholds. | ~240 |
 | `siem_logger.py` | Structured security event logging. CEF/JSON output for Splunk, Elastic, QRadar. 17 event types. | ~235 |
-| `sidecar.py` | REST proxy server. Exposes all security modules as HTTP endpoints for any language. | ~290 |
+| `sidecar.py` | REST proxy server. Exposes selected checks over HTTP. | ~290 |
 | `social_engineering_detector.py` | LLM multi-model consensus for social engineering detection. Optional, deterministic hash comparison. | ~265 |
 
 ---
 
 ## Sidecar Proxy (Language-Agnostic Integration)
 
-The sidecar proxy exposes sovereign-mcp security modules as REST endpoints. Any MCP server in any language (Node.js, Go, Rust, Python) can call these endpoints over HTTP.
+The sidecar offers individual HTTP checks. Its schema endpoint trusts the supplied schema. It does not enforce registry policy or dispatch authorization. The optional social engineering check reports unavailable with `safe=false` until configured. Keep the listener private.
 
 **Install and run:**
 
@@ -846,7 +800,7 @@ python -m sovereign_mcp.sidecar --port 9090
 | `/scan-deception` | POST | Prompt injection detection |
 | `/scan-pii` | POST | PII/sensitive data detection |
 | `/check-content` | POST | Toxic/harmful content check |
-| `/verify-output` | POST | Schema validation for tool outputs |
+| `/verify-output` | POST | Checks only the schema supplied in the request |
 | `/evaluate-ethics` | POST | Ethical action evaluation |
 | `/scan-social-engineering` | POST | LLM consensus social engineering detection (optional) |
 

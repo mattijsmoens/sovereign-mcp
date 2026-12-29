@@ -35,11 +35,12 @@ Requires the official SDK: pip install mcp
 """
 
 import asyncio
+import copy
 import inspect
 import logging
 
 from sovereign_mcp.tool_registry import ToolRegistry
-from sovereign_mcp.output_gate import OutputGate
+from sovereign_mcp.output_gate import GateResult, OutputGate
 
 logger = logging.getLogger(__name__)
 
@@ -83,9 +84,11 @@ _LOWLEVEL_ATTRS = ("_lowlevel_server", "_mcp_server")
 class GateDeclined(Exception):
     """Raised when on_decline='raise'. Carries the GateResult as `.result`."""
 
-    def __init__(self, result):
+    def __init__(self, result, *, executed=False):
         self.result = result
-        super().__init__("[{}] {}".format(result.layer, result.reason))
+        self.executed = executed
+        stage = "output withheld after execution" if executed else "not executed"
+        super().__init__("[{}] {} ({})".format(result.layer, result.reason, stage))
 
 
 #: What the model sees when a call is declined. Deliberately names the layer
@@ -93,7 +96,7 @@ class GateDeclined(Exception):
 #: specific reason lets it correct course or stop.
 _DECLINE_TEMPLATE = (
     "BLOCKED by SovereignShield ({layer}): {reason}\n"
-    "This tool call was not executed. Do not retry it unchanged."
+    "{outcome}"
 )
 
 #: JSON Schema spells these differently from sovereign-mcp's frozen field map.
@@ -166,6 +169,18 @@ def _schema_of(tool, which):
     return None
 
 
+def _additional_text(result):
+    """Collect textual blocks alongside a separate structured result."""
+    result = getattr(result, "root", result)
+    if not any(isinstance(getattr(result, key, None), dict)
+               for key in ("structured_content", "structuredContent")):
+        return None
+    blocks = getattr(result, "content", None) or []
+    if not isinstance(blocks, (list, tuple)):
+        blocks = [blocks]
+    return "\n".join(b.text for b in blocks if getattr(b, "type", None) == "text") or None
+
+
 def _as_dict(result):
     """Coerce a tools/call result into the dict the gate verifies.
 
@@ -196,6 +211,18 @@ def _lowlevel_of(server):
     return server
 
 
+def _in_process_context(method):
+    """Provide the protocol version used by SDK 2.x transport-free handlers."""
+    try:
+        from mcp.server.context import ServerRequestContext
+        from mcp.types.version import LATEST_MODERN_VERSION
+    except ImportError:
+        # Early 2.x dispatchers do not require a protocol version.
+        return None
+    return ServerRequestContext(session=None, lifespan_context=None,
+                                protocol_version=LATEST_MODERN_VERSION, method=method)
+
+
 async def _discover_tools(server):
     """Return the tool definitions a server exposes, at any API level.
 
@@ -210,6 +237,14 @@ async def _discover_tools(server):
         return list(tools)
 
     low = _lowlevel_of(server)
+    getter = getattr(low, "get_request_handler", None)
+    if callable(getter):
+        entry = getter("tools/list")
+        if entry is None:
+            raise RuntimeError("The server has no tools/list handler to freeze.")
+        params = entry.params_type() if entry.params_type else None
+        result = await entry.handler(_in_process_context("tools/list"), params)
+        return list(getattr(result, "root", result).tools)
     handler = low.request_handlers.get(types.ListToolsRequest)
     if handler is None:
         raise RuntimeError(
@@ -279,7 +314,7 @@ async def invoke_tool(server, name, arguments):
     line, handler, _ = found
     if line == "2.x":
         params = types.CallToolRequestParams(name=name, arguments=arguments)
-        result = await handler(None, params)
+        result = await handler(_in_process_context(_CALL_TOOL_METHOD), params)
     else:
         result = await handler(types.CallToolRequest(
             method=_CALL_TOOL_METHOD,
@@ -292,11 +327,13 @@ async def invoke_tool(server, name, arguments):
     return blocked, text
 
 
-def _decline_blocks(gate_result):
+def _decline_blocks(gate_result, *, executed=False):
+    outcome = ("The tool ran. Its output was withheld. Check for side effects before retrying."
+               if executed else "This tool call was not executed. Do not retry it unchanged.")
     return [TextContent(
         type="text",
         text=_DECLINE_TEMPLATE.format(
-            layer=gate_result.layer, reason=gate_result.reason),
+            layer=gate_result.layer, reason=gate_result.reason, outcome=outcome),
     )]
 
 
@@ -309,12 +346,15 @@ class _Verifier:
     """
 
     def __init__(self, gate=None, risk_level="HIGH", verify_output=True,
-                 on_decline="block", pii_policy="warn"):
+                 on_decline="block", pii_policy="warn", call_context=None):
         if on_decline not in ("block", "raise", "log"):
             raise ValueError(
                 "on_decline must be 'block', 'raise' or 'log', got {!r}".format(
                     on_decline)
             )
+        if call_context is not None and not callable(call_context):
+            raise TypeError("call_context must be a server-side callable")
+        self._call_context = call_context
         self._gate = gate
         self._risk_level = risk_level
         self._verify_output = verify_output
@@ -366,30 +406,47 @@ class _Verifier:
         )
         return OutputGate(frozen, pii_policy=self._pii_policy)
 
-    async def before(self, name, args):
-        """A GateResult to decline with, or None to let the call proceed."""
+    async def before(self, name, args, context=None):
+        """Resolve trusted application context once per invocation."""
         await self.ensure_frozen()
+        if context is None:
+            context = {}
+        if self._call_context is not None:
+            try:
+                fields = self._call_context(name, copy.deepcopy(args))
+                if inspect.isawaitable(fields):
+                    fields = await fields
+                allowed = {"identity_id", "identity_token", "action", "target", "approval_id"}
+                if not isinstance(fields, dict) or set(fields) - allowed:
+                    raise ValueError("Invalid call context")
+                context.update(fields)
+            except Exception:
+                return self._note(GateResult(False, "call_context",
+                                             "Trusted context unavailable.", 0), name)
         result = await asyncio.to_thread(
-            self._gate.verify_call, name, input_params=args
+            self._gate.verify_call, name, input_params=args, **context
         )
         return None if result.accepted else self._note(result, name)
 
-    async def after(self, name, args, call_result):
-        """A GateResult to decline with, or None to let the result through."""
+    async def after(self, name, args, call_result, context=None):
+        """Validate a returned result without consuming another approval."""
         if not self._verify_output:
             return None
+        context = {k: v for k, v in (context or {}).items() if k != "approval_id"}
+        if isinstance(self._gate, OutputGate):
+            context["display_text"] = _additional_text(call_result)
         result = await asyncio.to_thread(
-            self._gate.verify, name, _as_dict(call_result), input_params=args
+            self._gate.verify, name, _as_dict(call_result), input_params=args, **context
         )
-        return None if result.accepted else self._note(result, name)
+        return None if result.accepted else self._note(result, name, executed=True)
 
-    def _note(self, gate_result, tool_name):
+    def _note(self, gate_result, tool_name, *, executed=False):
         logger.warning(
             "SovereignShield declined %s at layer %s: %s",
             tool_name, gate_result.layer, gate_result.reason,
         )
         if self._on_decline == "raise":
-            raise GateDeclined(gate_result)
+            raise GateDeclined(gate_result, executed=executed)
         if self._on_decline == "log":
             return None
         return gate_result
@@ -400,7 +457,7 @@ class _Verifier:
 # --------------------------------------------------------------------------
 
 def protect(server, *, gate=None, risk_level="HIGH", verify_output=True,
-            on_decline="block", pii_policy="warn"):
+            on_decline="block", pii_policy="warn", call_context=None):
     """Protect a server that already exists, whichever API built it.
 
     Works on the low-level `Server` - the API most published MCP servers use,
@@ -443,37 +500,39 @@ def protect(server, *, gate=None, risk_level="HIGH", verify_output=True,
         logger.info("SovereignShield: server already protected; leaving it alone.")
         return server
 
-    verifier = _Verifier(gate, risk_level, verify_output, on_decline, pii_policy)
+    verifier = _Verifier(gate, risk_level, verify_output, on_decline, pii_policy, call_context)
     verifier.bind(server)
 
-    def _blocked(gate_result, wrap):
+    def _blocked(gate_result, wrap, executed=False):
         result = CallToolResult(
-            content=_decline_blocks(gate_result), is_error=True)
+            content=_decline_blocks(gate_result, executed=executed), is_error=True)
         return types.ServerResult(result) if wrap else result
 
     if line == "2.x":
         async def guarded(ctx, params):
             name = params.name
-            args = dict(params.arguments or {})
-            declined = await verifier.before(name, args)
+            args = copy.deepcopy(dict(params.arguments or {}))
+            context = {}
+            declined = await verifier.before(name, args, context)
             if declined is not None:
                 return _blocked(declined, wrap=False)
             result = await original(ctx, params)
-            declined = await verifier.after(name, args, result)
+            declined = await verifier.after(name, args, result, context)
             if declined is not None:
-                return _blocked(declined, wrap=False)
+                return _blocked(declined, wrap=False, executed=True)
             return result
     else:
         async def guarded(req):
             name = req.params.name
-            args = dict(req.params.arguments or {})
-            declined = await verifier.before(name, args)
+            args = copy.deepcopy(dict(req.params.arguments or {}))
+            context = {}
+            declined = await verifier.before(name, args, context)
             if declined is not None:
                 return _blocked(declined, wrap=True)
             result = await original(req)
-            declined = await verifier.after(name, args, result)
+            declined = await verifier.after(name, args, result, context)
             if declined is not None:
-                return _blocked(declined, wrap=True)
+                return _blocked(declined, wrap=True, executed=True)
             return result
 
     guarded._sovereign_protected = True
@@ -520,9 +579,9 @@ if Extension is not None:
         identifier = "dev.sovereignshield/gate"
 
         def __init__(self, gate=None, risk_level="HIGH", verify_output=True,
-                     on_decline="block", pii_policy="warn"):
+                     on_decline="block", pii_policy="warn", call_context=None):
             self._verifier = _Verifier(
-                gate, risk_level, verify_output, on_decline, pii_policy)
+                gate, risk_level, verify_output, on_decline, pii_policy, call_context)
 
         def bind(self, server):
             """Attach to the server whose tools should be frozen.
@@ -542,19 +601,20 @@ if Extension is not None:
 
         async def intercept_tool_call(self, params, ctx, call_next):
             name = params.name
-            args = dict(params.arguments or {})
+            args = copy.deepcopy(dict(params.arguments or {}))
 
-            declined = await self._verifier.before(name, args)
+            context = {}
+            declined = await self._verifier.before(name, args, context)
             if declined is not None:
                 return CallToolResult(
                     content=_decline_blocks(declined), is_error=True)
 
             result = await call_next(ctx)
 
-            declined = await self._verifier.after(name, args, result)
+            declined = await self._verifier.after(name, args, result, context)
             if declined is not None:
                 return CallToolResult(
-                    content=_decline_blocks(declined), is_error=True)
+                    content=_decline_blocks(declined, executed=True), is_error=True)
             return result
 
         async def _ensure_frozen(self):
@@ -576,7 +636,7 @@ else:  # pragma: no cover - depends on which SDK line is installed
 
 def sovereign_server(name=None, *, gate=None, risk_level="HIGH",
                      verify_output=True, on_decline="block",
-                     pii_policy="warn", **kwargs):
+                     pii_policy="warn", call_context=None, **kwargs):
     """Create a new protected server, using whichever SDK is installed.
 
     A drop-in replacement for `MCPServer(...)` (2.x) or `FastMCP(...)` (1.x) -
@@ -589,7 +649,7 @@ def sovereign_server(name=None, *, gate=None, risk_level="HIGH",
     if MCPServer is not None:
         sentinel = SovereignGate(
             gate=gate, risk_level=risk_level, verify_output=verify_output,
-            on_decline=on_decline, pii_policy=pii_policy,
+            on_decline=on_decline, pii_policy=pii_policy, call_context=call_context,
         )
         extensions = list(kwargs.pop("extensions", None) or ())
         extensions.append(sentinel)
@@ -605,7 +665,7 @@ def sovereign_server(name=None, *, gate=None, risk_level="HIGH",
         server = FastMCP(name, **kwargs)
         return protect(server, gate=gate, risk_level=risk_level,
                        verify_output=verify_output, on_decline=on_decline,
-                       pii_policy=pii_policy)
+                       pii_policy=pii_policy, call_context=call_context)
 
     raise RuntimeError(  # pragma: no cover
         "No high-level MCP server class found. Install a supported SDK: "

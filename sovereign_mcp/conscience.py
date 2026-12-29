@@ -58,13 +58,18 @@ _IP_WORDS = [
 _IP_WORDS_PATTERN = re.compile(r'\b(' + '|'.join(_IP_WORDS) + r')\b')
 
 
+def _source_digest():
+    with open(__file__, "rb") as source:
+        return hashlib.sha256(source.read()).digest()
+
+
 class Conscience(metaclass=FrozenNamespace):
     """
     Immutable ethical evaluation engine.
 
     Evaluates proposed actions against ethical directives using
     pre-compiled regex patterns. The class is sealed with FrozenNamespace,
-    making all directives physically immutable at runtime.
+    guarding against ordinary attribute reassignment.
 
     Checks (in order):
         1. Creative exemption
@@ -94,59 +99,23 @@ class Conscience(metaclass=FrozenNamespace):
         ),
     }
 
-    _SELF_HASH = None
-    _STATE = {"last_integrity_check": 0, "integrity_cache_ttl": 60}
+    # The package manifest checks installed files at import. Keep this
+    # source baseline in the class definition, without post-freeze writes.
+    _SELF_HASH = _source_digest()
 
-    # ---------------------------------------------------------------
-    # HASH INTEGRITY SEAL
-    # ---------------------------------------------------------------
     @classmethod
     def initialize(cls, data_dir="data"):
-        """
-        Seal the conscience module with hash verification.
-        On first run, computes SHA-256 and writes to lockfile.
-        On subsequent runs, verifies integrity.
-        """
-        try:
-            os.makedirs(data_dir, exist_ok=True)
-            lockfile_path = os.path.join(data_dir, ".conscience_lock")
-            if not os.path.exists(lockfile_path):
-                with open(__file__, 'rb') as f:
-                    cls._SELF_HASH = hashlib.sha256(f.read()).hexdigest()
-                with open(lockfile_path, "w", encoding="utf-8") as lf:
-                    lf.write(cls._SELF_HASH)
-                logger.info(f"[Conscience] Sealed. Lock: {cls._SELF_HASH[:16]}...")
-            else:
-                with open(lockfile_path, "r", encoding="utf-8") as lf:
-                    cls._SELF_HASH = lf.read().strip()
-                logger.info("[Conscience] Restored from lockfile.")
-            cls.verify_integrity()
-        except Exception as e:
-            logger.critical(f"[Conscience] Initialization failed: {e}. Fail-closed.")
-            raise RuntimeError(f"Conscience initialization failed: {e}")
+        """Check the import-time baseline. No writable lockfile is needed."""
+        return cls.verify_integrity()
 
     @classmethod
     def verify_integrity(cls):
-        """
-        Verify source file has not been modified since sealing.
-        Raises RuntimeError on hash mismatch (fail-closed).
-        """
-        if cls._SELF_HASH:
-            now = time.time()
-            if (now - cls._STATE.get("last_integrity_check", 0)) < cls._STATE.get("integrity_cache_ttl", 60):
-                return True
-            try:
-                with open(__file__, 'rb') as f:
-                    current_hash = hashlib.sha256(f.read()).hexdigest()
-                if current_hash != cls._SELF_HASH:
-                    logger.critical("INTEGRITY VIOLATION: Conscience module has been tampered with.")
-                    raise RuntimeError("Conscience integrity violation — module tampered.")
-                cls._STATE["last_integrity_check"] = now
-            except RuntimeError:
-                raise
-            except Exception as e:
-                logger.critical(f"INTEGRITY CHECK FAILED: {e}")
-                raise RuntimeError(f"Conscience integrity check failed: {e}")
+        try:
+            current = _source_digest()
+        except OSError as exc:
+            raise RuntimeError("Cannot verify Conscience source") from exc
+        if current != cls._SELF_HASH:
+            raise RuntimeError("Conscience source changed after import")
         return True
 
     # ---------------------------------------------------------------
