@@ -182,3 +182,18 @@ def test_both_text_and_structured_data_are_screened():
     gate = OutputGate(registry(allowed_domains=["notes.example"]))
     result = gate.verify("print_notes", {"status": "ready"}, display_text="https://other.example/x")
     assert result.layer == "domain_check" and not result.accepted
+
+
+def test_approval_and_denial_are_exclusive_and_revocation_is_explicit():
+    approvals = HumanApprovalChecker()
+    ticket = approvals.check(REQUEST, LIMIT)[2]
+    assert not approvals.revoke(ticket)[0]
+    assert approvals.approve(ticket)[0]
+    assert not approvals.deny(ticket)[0]
+    assert approvals.revoke(ticket)[0]
+    assert not approvals.revoke(ticket)[0]
+    assert not approvals.check(REQUEST, LIMIT, approval_id=ticket)[0]
+
+    ticket = approvals.check(REQUEST, LIMIT)[2]
+    assert approvals.deny(ticket)[0]
+    assert not approvals.approve(ticket)[0]

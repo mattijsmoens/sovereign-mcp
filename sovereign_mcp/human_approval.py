@@ -105,11 +105,26 @@ class HumanApprovalChecker:
             return True, "Approved by human operator."
 
     def deny(self, pending_id):
-        """Deny a request or revoke an unconsumed grant."""
+        """Decide a pending request once, even if another reviewer approves."""
         with self._lock:
-            if self.__pending.pop(pending_id, None) is None:
-                return False, "Request not found."
+            pending = self.__pending.get(pending_id)
+            if not pending or pending.approved:
+                return False, "Request missing or already approved."
+            del self.__pending[pending_id]
+            if time.monotonic() >= pending.expires_at:
+                return False, "Approval timeout. Auto-declined."
             return True, "Denied by human operator."
+
+    def revoke(self, pending_id):
+        """Cancel an approved grant before the matching call consumes it."""
+        with self._lock:
+            pending = self.__pending.get(pending_id)
+            if not pending or not pending.approved:
+                return False, "No unconsumed grant."
+            del self.__pending[pending_id]
+            if time.monotonic() >= pending.expires_at:
+                return False, "Grant expired."
+            return True, "Grant revoked."
 
     def check_timeout(self, pending_id):
         """Return (expired or resolved, reason, already resolved)."""
