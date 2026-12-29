@@ -1,5 +1,5 @@
 {
-  "aggregate_hash": "3251a2e0f821a758ddb6acec18d962fc20d19e756e978b9c3596d98ce8f02d39",
+  "aggregate_hash": "8c56e4d7bd1a14f7d2994ec7793133b3282bfbfd359ef7af19fc9d6ababed35e",
   "file_count": 38,
   "files": {
     "__init__.py": {
@@ -19,8 +19,8 @@
       "size": 952
     },
     "audit_log.py": {
-      "sha256": "d8ba9de48a3fd543b1ddcef29ebd030ebe59be9b5f285fe6257f4beebb96a060",
-      "size": 13597
+      "sha256": "5a8cb97486f45570de5bf19624052f0d1873fee43b576cb51317e09104939639",
+      "size": 14783
     },
     "canonical_json.py": {
       "sha256": "722d150983287d0cad0c761e1123803fcf3d9d81e8925ae7bb97e37838fccecc",

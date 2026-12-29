@@ -35,3 +35,8 @@ tools/verify/
 tools/worklist.json
 tools/shortlist.json
 tools/*.whl
+
+# Runtime audit files
+*.jsonl
+*.jsonl.head
+*.jsonl.lock

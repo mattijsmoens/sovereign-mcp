@@ -596,6 +596,13 @@ A configured threshold without a checker blocks dispatch. `pending_requests()` g
 
 ## Hash-Chained Audit Log
 
+On the current branch each persisted append runs under a local file lock. The logger flushes the entry before replacing the separate head file. Keep the log, `<log>.head` and `<log>.lock` in a private directory on one host. Use a single log per application when other writers might run a release with a different locking protocol.
+
+`log_verification(..., request_id=...)` returns a boolean. `log_incident` returns the incident ID on success and `None` if storage failed. When an audit is mandatory, require a successful write before dispatch and check the result after execution as well. A broken writer reports `healthy=False` and stops appending. The operator should preserve the files and reconcile them with a trusted copy before starting a new log.
+
+A populated log needs a matching head file. Emptying the log while leaving its head, an incomplete final line, a malformed anchor, or a failed anchor update makes verification fail. A prior unanchored log needs independent review before migration. A new process cannot distinguish the loss of both files from a new path. Keep an independent copy of the head outside this trust boundary.
+
+
 Every verification decision, every incident, and every tool call is logged with a hash chain for tamper detection. Each entry includes the SHA-256 hash of the previous entry, so editing or removing an entry breaks the chain.
 
 `verify_chain()` re-reads the log **from disk** by default (`from_disk=True`), because the threat is someone editing the file — verifying the in-memory copy could never detect that. Opening an `AuditLog` on an existing file resumes the chain rather than restarting from the genesis hash, so continuity survives a restart.

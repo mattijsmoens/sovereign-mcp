@@ -1,15 +1,14 @@
 """
 AuditLog — Hash-Chained Tamper-Evident Logging.
 =================================================
-Every verification decision, every incident, and every tool call
-is logged with a hash chain for tamper detection.
-
-Each entry includes the SHA-256 hash of the previous entry.
-Tampering with any entry breaks the chain.
+Records passed to this logger are linked by a SHA-256 chain and a local
+head file. Protect both files. This is not a signature or a remote witness.
 
 Part of Phase 7: Incident Response Pipeline.
 """
 
+from contextlib import contextmanager
+import tempfile
 import hashlib
 import hmac
 import json
@@ -39,8 +38,12 @@ class AuditLog:
         """
         self._entries = []
         self._last_hash = "0" * 64  # Genesis hash
-        self._lock = threading.Lock()
-        self._log_file = log_file
+        self._lock = threading.RLock()
+        self._log_file = os.fsdecode(log_file) if log_file is not None else None
+        if log_file is not None and not self._log_file.strip():
+            raise ValueError("A persistent audit needs a file name.")
+        self._snapshot = None
+        self._healthy = True
 
         if log_file:
             os.makedirs(os.path.dirname(log_file) or ".", exist_ok=True)
@@ -52,33 +55,70 @@ class AuditLog:
             # a log it had never read.
             self._load_existing()
 
-    def _load_existing(self):
-        """Read an existing log file so the chain continues across restarts."""
-        if not os.path.exists(self._log_file):
+    @contextmanager
+    def _exclusive(self):
+        """Serialize cooperating writers across processes on a local filesystem."""
+        if not self._log_file:
+            yield
             return
+        lock_path = self._log_file + ".lock"
+        with open(lock_path, "a+b") as lock:
+            if os.name == "nt":
+                import msvcrt
+                if not lock.tell():
+                    lock.write(b"\0")
+                    lock.flush()
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                if os.name == "nt":
+                    lock.seek(0)
+                    msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+
+    def _snapshot_key(self):
         try:
-            with open(self._log_file, "r", encoding="utf-8") as f:
-                for line in f:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        entry = json.loads(line)
-                    except json.JSONDecodeError:
-                        logger.warning(
-                            "[AuditLog] Skipping unparseable line while loading "
-                            "existing log; verify_chain() will report the break."
-                        )
-                        continue
-                    self._entries.append(entry)
-            if self._entries:
-                self._last_hash = self._entries[-1].get("entry_hash", self._last_hash)
-                logger.info(
-                    f"[AuditLog] Resumed existing chain: {len(self._entries)} "
-                    f"entries, head {self._last_hash[:16]}..."
-                )
-        except Exception as e:
-            logger.error(f"[AuditLog] Could not load existing log: {e}")
+            state = os.stat(self._log_file)
+            return state.st_ino, state.st_size, state.st_mtime_ns
+        except FileNotFoundError:
+            return None
+
+    def _sync(self):
+        """Validate first, then adopt the latest committed chain under the file lock."""
+        key = self._snapshot_key()
+        if self._snapshot == key and self._entries:
+            return not self._check_head_anchor(self._entries)
+        entries = self._read_entries_from_disk()
+        if entries is None or not self._validate(entries, True)[0]:
+            return False
+        # A writer that has seen a longer history must never silently rewind.
+        if len(entries) < len(self._entries):
+            return False
+        if self._entries and entries[len(self._entries) - 1]["entry_hash"] != self._last_hash:
+            return False
+        self._entries = entries
+        self._last_hash = entries[-1]["entry_hash"] if entries else "0" * 64
+        self._snapshot = key
+        return True
+
+    def _load_existing(self):
+        try:
+            with self._exclusive():
+                self._healthy = self._sync()
+        except (OSError, ValueError, TypeError, RecursionError):
+            self._healthy = False
+        if not self._healthy:
+            logger.error("Audit log unavailable or incomplete. Preserving existing files.")
+
+    @property
+    def healthy(self):
+        return self._healthy
 
     def log_incident(self, tool_name, layer, severity, reason,
                      tool_output=None, input_params=None):
@@ -126,10 +166,10 @@ class AuditLog:
             else:
                 entry["input_params"] = params_str
 
-        self._append(entry)
-        return incident_id
+        return incident_id if self._append(entry) else None
 
-    def log_verification(self, tool_name, accepted, layer, latency_ms, reason=""):
+    def log_verification(self, tool_name, accepted, layer, latency_ms, reason="", *,
+                         request_id=None):
         """
         Log a verification result (both accepts and declines).
 
@@ -138,7 +178,10 @@ class AuditLog:
             accepted: Whether the verification passed.
             layer: Final layer reached.
             latency_ms: Total verification latency.
-            reason: Optional reason string.
+            reason: Optional reason string. Avoid sensitive details.
+            request_id: Optional application-generated correlation ID.
+
+        Returns True only after a successful append.
         """
         now = time.time()
         entry = {
@@ -151,94 +194,78 @@ class AuditLog:
             "reason": reason,
             "type": "verification",
         }
-        self._append(entry)
+        if request_id is not None:
+            if not isinstance(request_id, str) or not request_id.strip():
+                raise ValueError("request_id must be a nonempty string")
+            entry["request_id"] = request_id
+        return self._append(entry)
 
     def _append(self, entry):
-        """Append an entry with hash chaining. Thread-safe."""
         with self._lock:
-            # Add hash chain
-            entry["previous_hash"] = self._last_hash
-            entry_json = json.dumps(entry, sort_keys=True, separators=(",", ":"))
-            entry["entry_hash"] = hashlib.sha256(entry_json.encode("utf-8")).hexdigest()
-
-            self._entries.append(entry)
-            self._last_hash = entry["entry_hash"]
-
-            # Persist if log file configured
-            # IMPORTANT: Re-serialize WITH entry_hash included so the file
-            # is independently verifiable without the in-memory state.
-            if self._log_file:
-                try:
-                    full_entry_json = json.dumps(entry, sort_keys=True, separators=(",", ":"))
-                    with open(self._log_file, "a", encoding="utf-8") as f:
-                        # M-05: File-level locking for multi-process safety
-                        try:
-                            import sys
-                            if sys.platform == "win32":
-                                import msvcrt
-                                msvcrt.locking(f.fileno(), msvcrt.LK_LOCK, 1)
-                            else:
-                                import fcntl
-                                fcntl.flock(f.fileno(), fcntl.LOCK_EX)
-                        except (ImportError, OSError):
-                            pass  # Best-effort locking
-                        f.write(full_entry_json + "\n")
-                        f.flush()
-                    self._write_head_anchor(len(self._entries), entry["entry_hash"])
-                except Exception as e:
-                    # M-06: Rollback in-memory state on write failure
-                    self._entries.pop()
-                    self._last_hash = entry["previous_hash"]
-                    logger.error(f"[AuditLog] Failed to persist entry (in-memory rolled back): {e}")
+            if not self._healthy:
+                return False
+            try:
+                with self._exclusive():
+                    if self._log_file and not self._sync():
+                        raise ValueError("Invalid persisted chain")
+                    entry["previous_hash"] = self._last_hash
+                    data = json.dumps(entry, sort_keys=True, separators=(",", ":"), allow_nan=False)
+                    entry["entry_hash"] = hashlib.sha256(data.encode("utf-8")).hexdigest()
+                    if self._log_file:
+                        encoded = json.dumps(entry, sort_keys=True, separators=(",", ":"))
+                        fd = os.open(self._log_file, os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600)
+                        with os.fdopen(fd, "a", encoding="utf-8") as handle:
+                            handle.write(encoded + "\n")
+                            handle.flush()
+                            os.fsync(handle.fileno())
+                        self._write_head_anchor(len(self._entries) + 1, entry["entry_hash"])
+                        self._snapshot = self._snapshot_key()
+                    self._entries.append(entry)
+                    self._last_hash = entry["entry_hash"]
+                    return True
+            except (OSError, ValueError, TypeError, RecursionError):
+                # If anchor replacement failed after the data write, retain that
+                # evidence and refuse more writes until the operator reconciles it.
+                self._healthy = False
+                logger.error("Audit append failed. Check log storage and head file.")
+                return False
 
     def verify_chain(self, from_disk=True):
-        """
-        Verify the integrity of the entire hash chain.
-
-        Args:
-            from_disk: When a log file is configured, re-read it and verify
-                what is actually stored rather than the in-memory copy. This
-                is the default because the threat being defended against is
-                someone editing the file; verifying memory could never detect
-                that. Pass False to check only the in-memory entries.
-
-        Returns:
-            tuple: (is_valid: bool, broken_at: int or None)
-        """
-        entries = self._entries
-        if from_disk and self._log_file:
-            entries = self._read_entries_from_disk()
-            if entries is None:
+        """Return (intact, first invalid index). Check persistent storage by default."""
+        with self._lock:
+            if not from_disk or not self._log_file:
+                return self._validate(self._entries, False)
+            try:
+                with self._exclusive():
+                    entries = self._read_entries_from_disk()
+                    if entries is None:
+                        return False, 0
+                    valid, index = self._validate(entries, True)
+                    if not valid:
+                        return False, index
+                    if len(entries) < len(self._entries):
+                        return False, len(entries)
+                    if self._entries and entries[len(self._entries) - 1]["entry_hash"] != self._last_hash:
+                        return False, len(self._entries) - 1
+                    return True, None
+            except (OSError, ValueError, TypeError, RecursionError):
                 return False, 0
 
-        if not entries:
-            return True, None
-
-        expected_prev = "0" * 64  # Genesis hash
-
-        for i, entry in enumerate(entries):
-            # Check previous hash link (constant-time comparison)
-            if not hmac.compare_digest(entry.get("previous_hash", ""), expected_prev):
-                return False, i
-
-            # Verify entry hash
-            entry_copy = dict(entry)
-            stored_hash = entry_copy.pop("entry_hash", None)
-            entry_json = json.dumps(entry_copy, sort_keys=True, separators=(",", ":"))
-            computed_hash = hashlib.sha256(entry_json.encode("utf-8")).hexdigest()
-
-            if not hmac.compare_digest(computed_hash, stored_hash or ""):
-                return False, i
-
-            expected_prev = stored_hash
-
-        # Chain links are intact; check nothing was lopped off the end.
-        if from_disk and self._log_file:
-            truncation = self._check_head_anchor(entries)
-            if truncation:
-                logger.error(f"[AuditLog] Chain anchor mismatch: {truncation}")
-                return False, len(entries)
-
+    def _validate(self, entries, check_head):
+        previous = "0" * 64
+        for index, row in enumerate(entries):
+            if not isinstance(row, dict) or row.get("previous_hash") != previous:
+                return False, index
+            data = dict(row)
+            recorded = data.pop("entry_hash", None)
+            encoded = json.dumps(data, sort_keys=True, separators=(",", ":"), allow_nan=False)
+            computed = hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+            if (not isinstance(recorded, str) or not recorded.isascii()
+                    or not hmac.compare_digest(computed, recorded)):
+                return False, index
+            previous = recorded
+        if check_head and self._check_head_anchor(entries):
+            return False, len(entries)
         return True, None
 
     @property
@@ -259,61 +286,59 @@ class AuditLog:
         anchor on separate storage, or shipping entries to an append-only sink,
         is what makes truncation genuinely infeasible.
         """
+        temp = None
         try:
-            with open(self._head_file, "w", encoding="utf-8") as f:
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", delete=False,
+                                             dir=os.path.dirname(os.path.abspath(self._head_file))) as f:
+                temp = f.name
                 json.dump({"count": count, "head_hash": head_hash}, f)
-        except Exception as e:
-            logger.warning(f"[AuditLog] Could not update head anchor: {e}")
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(temp, self._head_file)
+            temp = None
+        finally:
+            if temp is not None:
+                os.unlink(temp)
+
+    @staticmethod
+    def _unique(pairs):
+        row = {}
+        for key, value in pairs:
+            if key in row:
+                raise ValueError("Duplicate audit field")
+            row[key] = value
+        return row
 
     def _check_head_anchor(self, entries):
-        """Compare entries against the recorded head. Returns reason or None."""
-        head_file = self._head_file
-        if not head_file or not os.path.exists(head_file):
-            return None
+        """A missing or invalid anchor cannot vouch for a populated log."""
         try:
-            with open(head_file, "r", encoding="utf-8") as f:
-                anchor = json.load(f)
-        except Exception as e:
-            return f"head anchor unreadable: {e}"
-
-        expected_count = anchor.get("count")
-        expected_head = anchor.get("head_hash")
-        if expected_count is not None and len(entries) != expected_count:
-            return (
-                f"chain length {len(entries)} does not match the recorded "
-                f"length {expected_count} - entries were added or removed"
-            )
-        if entries and expected_head:
-            actual_head = entries[-1].get("entry_hash", "")
-            if not hmac.compare_digest(actual_head, expected_head):
-                return "chain head does not match the recorded head"
+            with open(self._head_file, encoding="utf-8") as handle:
+                anchor = json.load(handle, object_pairs_hook=self._unique)
+        except FileNotFoundError:
+            return "missing anchor" if entries else None
+        except (OSError, ValueError, RecursionError):
+            return "unreadable anchor"
+        if not isinstance(anchor, dict) or type(anchor.get("count")) is not int:
+            return "invalid anchor"
+        if not entries or len(entries) != anchor["count"]:
+            return "unexpected length"
+        if entries[-1].get("entry_hash") != anchor.get("head_hash"):
+            return "unexpected head"
         return None
 
     def _read_entries_from_disk(self):
-        """Read the persisted chain. Returns None if the file is unreadable."""
-        if not os.path.exists(self._log_file):
-            # Nothing persisted yet is not a break.
-            return []
-        entries = []
         try:
-            with open(self._log_file, "r", encoding="utf-8") as f:
-                for line in f:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        entries.append(json.loads(line))
-                    except json.JSONDecodeError:
-                        # A corrupted line is itself evidence of tampering.
-                        logger.error(
-                            "[AuditLog] Unparseable entry in log file - "
-                            "treating the chain as broken."
-                        )
+            with open(self._log_file, encoding="utf-8") as handle:
+                rows = []
+                for line in handle:
+                    if not line.endswith("\n"):
                         return None
-        except Exception as e:
-            logger.error(f"[AuditLog] Could not read log file for verification: {e}")
+                    rows.append(json.loads(line, object_pairs_hook=self._unique))
+                return rows
+        except FileNotFoundError:
+            return []
+        except (OSError, ValueError, RecursionError):
             return None
-        return entries
 
     def get_incidents(self, severity=None, tool_name=None, limit=100):
         """
