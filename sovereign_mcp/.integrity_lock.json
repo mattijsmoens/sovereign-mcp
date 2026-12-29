@@ -1,5 +1,5 @@
 {
-  "aggregate_hash": "75eaf4a3d604db50120708834cdc01b60e2588f8274100cbab26ae7857d52fc3",
+  "aggregate_hash": "e420e0f68dd4aa88a1b8c84d177376c562d9d1e19b2c9f86d9fc7fa7d6087303",
   "file_count": 38,
   "files": {
     "__init__.py": {
@@ -51,12 +51,12 @@
       "size": 5998
     },
     "frozen_memory.c": {
-      "sha256": "c47b2d37276e7150934fb8f185329d85c7a7dc22a0150e67c65437ba0e3194d4",
-      "size": 13285
+      "sha256": "64f971fcd8ae75a606a052cfc9428a73a905f4397b1b6d111aecea9c935df076",
+      "size": 13486
     },
     "frozen_memory_fallback.py": {
-      "sha256": "7863a120f50e11fd00e53363256a8a8c254ac30a7f1ed5807e3821447694768e",
-      "size": 10602
+      "sha256": "57cf982de94a1f66b43a4dd2da7eaa3d1c587331f504ca2030e6f5967eb5af35",
+      "size": 10723
     },
     "frozen_namespace.py": {
       "sha256": "3b1ad0c076ff215d717c18df73e70a41c29ea939eb5a3f267e69c1c961d3e6d5",
@@ -91,16 +91,16 @@
       "size": 792
     },
     "integrations/mcp_sdk.py": {
-      "sha256": "860d2354ed972a10581d578409eb3583996a48568e48d6195a08fced111566b8",
-      "size": 27870
+      "sha256": "187f7524a56b3800e4b3a506868c6de3fd15976204209f62736dc896626ce468",
+      "size": 28837
     },
     "integrity_lock.py": {
       "sha256": "dc569c271b2b4635b3c000fb910e077d5b3104f1e3a75a7a5ee90de1dafbb920",
       "size": 13508
     },
     "output_gate.py": {
-      "sha256": "ec0ae5cb563223745b72a9d0254bfb684e9ee3787ff423d20e20478d4f2c12dc",
-      "size": 34938
+      "sha256": "83de731270f7b832b92cfa0723b91681f194a10512d96c6dbd933d9494aeb5db",
+      "size": 35253
     },
     "permission_checker.py": {
       "sha256": "ac97f82f392108005be5414796a6bfe09fd30462e948a9cfec66c5d2a39b82e9",
@@ -135,8 +135,8 @@
       "size": 6057
     },
     "tool_registry.py": {
-      "sha256": "ee8095de4d3097ceabb3ce74b75f34d4568ca35ba98bf167ac903b35e670def3",
-      "size": 11191
+      "sha256": "e1f6dc62360e9be09a0740837a4dcdd45b3c32b63036581c7d598ad452f32845",
+      "size": 13767
     },
     "tool_updater.py": {
       "sha256": "704c0c871512f4b8402cd18fa43ab2e6e4c031e7d1669113d662f3c3d7fc47d0",

@@ -346,7 +346,7 @@ class _Verifier:
     """
 
     def __init__(self, gate=None, risk_level="HIGH", verify_output=True,
-                 on_decline="block", pii_policy="warn", call_context=None):
+                 on_decline="block", pii_policy="warn", call_context=None, require_memory_protection=False):
         if on_decline not in ("block", "raise", "log"):
             raise ValueError(
                 "on_decline must be 'block', 'raise' or 'log', got {!r}".format(
@@ -354,6 +354,14 @@ class _Verifier:
             )
         if call_context is not None and not callable(call_context):
             raise TypeError("call_context must be a server-side callable")
+        if type(require_memory_protection) is not bool:
+            raise TypeError("require_memory_protection must be a boolean")
+        if require_memory_protection:
+            if on_decline == "log":
+                raise ValueError("Required memory protection needs an enforcing gate")
+            if gate is not None and (not isinstance(gate, OutputGate) or not gate.memory_protected):
+                raise ValueError("Provide a gate with protected registry pages")
+        self._require_memory_protection = require_memory_protection
         self._call_context = call_context
         self._gate = gate
         self._risk_level = risk_level
@@ -399,7 +407,7 @@ class _Verifier:
                 output_schema=_to_frozen_schema(_schema_of(tool, "output")),
                 risk_level=self._risk_level,
             )
-        frozen = registry.freeze()
+        frozen = registry.freeze(require_memory_protection=self._require_memory_protection)
         logger.info(
             "SovereignShield froze %d tool definition(s): %s",
             len(tools), ", ".join(t.name for t in tools) or "(none)",
@@ -457,7 +465,7 @@ class _Verifier:
 # --------------------------------------------------------------------------
 
 def protect(server, *, gate=None, risk_level="HIGH", verify_output=True,
-            on_decline="block", pii_policy="warn", call_context=None):
+            on_decline="block", pii_policy="warn", call_context=None, require_memory_protection=False):
     """Protect a server that already exists, whichever API built it.
 
     Works on the low-level `Server` - the API most published MCP servers use,
@@ -500,7 +508,8 @@ def protect(server, *, gate=None, risk_level="HIGH", verify_output=True,
         logger.info("SovereignShield: server already protected; leaving it alone.")
         return server
 
-    verifier = _Verifier(gate, risk_level, verify_output, on_decline, pii_policy, call_context)
+    verifier = _Verifier(gate, risk_level, verify_output, on_decline, pii_policy, call_context,
+                         require_memory_protection)
     verifier.bind(server)
 
     def _blocked(gate_result, wrap, executed=False):
@@ -579,9 +588,10 @@ if Extension is not None:
         identifier = "dev.sovereignshield/gate"
 
         def __init__(self, gate=None, risk_level="HIGH", verify_output=True,
-                     on_decline="block", pii_policy="warn", call_context=None):
+                     on_decline="block", pii_policy="warn", call_context=None, require_memory_protection=False):
             self._verifier = _Verifier(
-                gate, risk_level, verify_output, on_decline, pii_policy, call_context)
+                gate, risk_level, verify_output, on_decline, pii_policy, call_context,
+                require_memory_protection)
 
         def bind(self, server):
             """Attach to the server whose tools should be frozen.
@@ -636,7 +646,7 @@ else:  # pragma: no cover - depends on which SDK line is installed
 
 def sovereign_server(name=None, *, gate=None, risk_level="HIGH",
                      verify_output=True, on_decline="block",
-                     pii_policy="warn", call_context=None, **kwargs):
+                     pii_policy="warn", call_context=None, require_memory_protection=False, **kwargs):
     """Create a new protected server, using whichever SDK is installed.
 
     A drop-in replacement for `MCPServer(...)` (2.x) or `FastMCP(...)` (1.x) -
@@ -650,6 +660,7 @@ def sovereign_server(name=None, *, gate=None, risk_level="HIGH",
         sentinel = SovereignGate(
             gate=gate, risk_level=risk_level, verify_output=verify_output,
             on_decline=on_decline, pii_policy=pii_policy, call_context=call_context,
+            require_memory_protection=require_memory_protection,
         )
         extensions = list(kwargs.pop("extensions", None) or ())
         extensions.append(sentinel)
@@ -665,7 +676,8 @@ def sovereign_server(name=None, *, gate=None, risk_level="HIGH",
         server = FastMCP(name, **kwargs)
         return protect(server, gate=gate, risk_level=risk_level,
                        verify_output=verify_output, on_decline=on_decline,
-                       pii_policy=pii_policy, call_context=call_context)
+                       pii_policy=pii_policy, call_context=call_context,
+                       require_memory_protection=require_memory_protection)
 
     raise RuntimeError(  # pragma: no cover
         "No high-level MCP server class found. Install a supported SDK: "

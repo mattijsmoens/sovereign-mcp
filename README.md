@@ -548,6 +548,24 @@ allowed, reason = PermissionChecker.check(
 
 ## Hardware Memory Protection
 
+`ToolRegistry.freeze()` attempts to store a read-only copy of each serialized tool definition. The registry checks the selected tool against that copy during both preflight and output verification. If a previously protected reference becomes unavailable or fails its check, the gate declines the request or result. The application must enforce that outcome.
+
+```python
+from sovereign_mcp import OutputGate, ToolRegistry
+
+registry = ToolRegistry()
+registry.register_tool("notes", "List notes", {}, {})
+frozen = registry.freeze(require_memory_protection=True)
+gate = OutputGate(frozen)
+assert gate.memory_protected
+print(gate.memory_backend)  # c_extension or ctypes_fallback
+assert gate.verify_call("notes", {}).accepted
+```
+
+By default a build without a usable backend can fall back to `python_only` at freeze time. Inspect the registry or gate, since an available backend may still fail allocation. The strict example refuses to freeze on failure and keeps the staged definitions available for retry. The SDK also accepts `require_memory_protection=True` in `protect()`, `sovereign_server()` and the SDK 2 extension. Discovery is lazy. Exercise the protected path before admitting production traffic. Strict mode is incompatible with `on_decline="log"`.
+
+Each protected definition uses its own page-aligned allocation. Allow at least a page per tool. `memory_protected` checks the full registry. The normal call path checks just the selected definition. The native backend uses the OS protection result at allocation, with a live page query on Windows. The ctypes backend can also query Linux process mappings. On platforms without a live query, protection status can depend on the recorded allocation result.
+
 The optional native and ctypes backends can mark a dedicated buffer read-only using OS page protections. This protects the allocated buffer. It does not make the entire interpreter, registry, Python objects or host read-only. Check availability and the buffer's status on the deployment platform.
 
 ```python
@@ -575,7 +593,7 @@ destroy(buf)
 | **C Extension** (`frozen_memory.c`) | Direct OS syscalls (`mmap`/`mprotect` on Unix, `VirtualAlloc`/`VirtualProtect` on Windows) | When compiled via `python setup.py build_ext --inplace` |
 | **ctypes Fallback** (`frozen_memory_fallback.py`) | Same OS syscalls via Python ctypes | Automatic when C extension unavailable |
 
-Inspect `sovereign_mcp.hardware_protection.BACKEND` and `is_available()`. A missing native extension may select the ctypes backend. If the deployment requires page protection, stop when the required backend or buffer protection is unavailable.
+For a native build, use a fresh source copy and run `python -m build --wheel`. Check the wheel using `verify_dist.py`. An in-place native build updates its source copy of the integrity manifest to include the platform binary. Keep this machine-specific manifest out of shared source commits. Portable wheel builds use `SOVEREIGN_MCP_SKIP_EXT=1` and seal the copied package separately.
 
 ## Which checks repeat
 

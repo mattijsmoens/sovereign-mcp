@@ -1,10 +1,6 @@
-# Sovereign MCP — Complete Code Documentation
+# Sovereign MCP API guide
 
-> **Sovereign MCP** is a deterministic security verification layer for the Model Context Protocol (MCP). It sits between AI models and their tools, ensuring every tool output passes through a four-layer verification chain before reaching the LLM context. Nothing is probabilistic in the decision path. Every accept/reject is a deterministic comparison — hashes match or they don't, schemas validate or they don't, patterns are found or they aren't.
-
-This document describes **every module, every class, every function, and every design decision** in the codebase. It is written as narrative prose so that someone reading the code for the first time understands not just *what* each piece does, but *why* it exists and *how* it connects to the rest of the system.
-
----
+Use the [current integration guide](README.md#dispatch-and-approval) for the execution order. This reference includes architectural background from earlier releases. Check the installed version, enabled layers and policy before relying on any optional control. An application must enforce a preflight refusal before dispatch. Model replies and dynamic state may vary.
 
 ## Table of Contents
 
@@ -99,7 +95,7 @@ This file manages the lifecycle of tool definitions from registration through fr
 
 Call `register_tool(name, description, input_schema, output_schema, capabilities=None, allowed_targets=None, risk_level="HIGH", verification_source=None, value_constraints=None, approval_thresholds=None, rate_limits=None, allowed_domains=None)`. Mutable inputs are copied. The field maps use the supported internal schema subset. A callback source is registered by reference. Keep its implementation and upstream under your control.
 
-`freeze()` validates settings and returns a registry. A rate policy accepts positive integer `max_per_minute` and `max_per_hour`. A per-tool domain list screens URL strings detected in arguments and outputs. Enforce actual destination and network policy independently.
+`freeze(*, require_memory_protection=False)` validates settings and returns a registry. Each definition gets a read-only baseline where available. The optional strict mode raises if the full set of pages cannot be protected and verified. A rate policy accepts positive integer `max_per_minute` and `max_per_hour`. A per-tool domain list screens URL strings detected in arguments and outputs. Enforce actual destination and network policy independently.
 
 ### `FrozenRegistry` — The Immutable Production Registry
 
@@ -111,9 +107,11 @@ Call `register_tool(name, description, input_schema, output_schema, capabilities
 
 **`tool_names`** — Property returning a tuple of all registered tool names.
 
-**`verify_tool_integrity(name)`** — Recomputes the SHA-256 hash of a tool's attributes and compares it to the stored `DEFINITION_HASH` using `hmac.compare_digest()` (constant-time comparison to prevent timing attacks). If the hashes don't match, something has been tampered with.
+`memory_backend` identifies the active implementation for this registry. `memory_protected` checks all the registered pages and their corresponding definitions. Both properties are available on `OutputGate`.
 
-**`verify_all_integrity()`** — Runs `verify_tool_integrity()` on every tool and recomputes the aggregate hash. Returns `(is_valid, failures)` where `failures` is a list of tool names that failed integrity verification.
+`verify_tool_integrity(name)` compares the current fields, stored representation, digest, registered callback identity and any protected reference. It returns a boolean and a reason. The gate runs this check on the tool at preflight and output review.
+
+`verify_all_integrity()` also checks the aggregate. It returns a boolean and a list of verification results including the tool names.
 
 ---
 
@@ -282,38 +280,19 @@ This is the critical component that makes the structured JSON consensus **determ
 
 ## 10. Consensus Verifier — Layer C
 
-**File:** `sovereign_mcp/consensus.py` (254 lines)
+### `ModelProvider`
 
-Layer C is the dual-model structured JSON consensus. Two independent LLMs process the same tool output and produce structured data. Their outputs are canonically normalized and hashed. **Hash match = accept. Hash mismatch = decline.** The models are probabilistic; the decision is deterministic.
-
-### `ModelProvider` — Abstract Base
-
-The abstract base class for LLM backends. Subclass this for OpenAI, Gemini, Ollama, etc.
-
-**`__init__(model_id, temperature)`** — Stores the model ID and temperature. **Enforces `temperature=0`** — if you pass any other value, it raises `ValueError`. Temperature > 0 introduces randomness, which would cause Model A to produce different output each time, leading to false rejections. The model ID and temperature are stored as name-mangled private attributes (`self.__model_id`, `self.__temperature`) with read-only properties, preventing modification after construction.
-
-**`extract_structured(content, schema)`** — Abstract method. Subclasses implement this to call their LLM with the tool output and frozen schema, returning structured JSON.
-
-### `MockModelProvider`
-
-A testing implementation that returns a fixed response. Has `set_response()` to change what it returns.
+Provide a distinct nonempty `model_id`, `temperature=0` and `extract_structured(content, schema)` returning a nonempty JSON object. Different identifiers alone cannot prove model independence. `MockModelProvider` is a test fixture. For the built-in HTTP providers install the `providers` extra.
 
 ### `ConsensusVerifier`
 
-**`__init__(model_a, model_b)`** — Takes two `ModelProvider` instances. **Enforces model diversity** — if both use the same `model_id`, it raises `ValueError` with the message `"Same model = same output = tautology (comparing X to X)"`. Also re-verifies both temperatures are 0.
+`ConsensusVerifier(model_a, model_b=None, consensus_models=None, *, timeout=30.0)` requires at least two providers. No provider is excluded from the vote. The timeout covers waiting for the optional callback and all responses.
 
-**`verify(tool_output, frozen_schema, verification_source)`** — The main verification method:
-
-1. Model A processes `tool_output` with the frozen schema → `output_a`
-2. Model B processes either `tool_output` or an independent `verification_source` (Countermeasure 2) → `output_b`
-3. Both outputs are canonically hashed via `hashes_match()`
-4. Match → accepted. Mismatch → declined.
-
-If either model throws an exception, the result is an automatic mismatch (fail-safe). The `verification_source` parameter enables independent source verification — Model B can verify the tool's output against a different data source entirely.
+`verify(tool_output, frozen_schema, verification_source=None)` gives the primary model the tool output. All other models receive either a copy of that output or the reference. Supply a callable for fresh independent data. A URL string is passed literally. Empty reference data, provider errors, invalid records, timeouts and disagreements decline the check. A nonempty schema enables field validation. Agreement on normalized values does not establish truth.
 
 ### `ConsensusResult`
 
-An immutable result object using `__slots__` and `object.__setattr__()` for construction. After `_initialized` is set to `True`, any further `__setattr__` calls raise `AttributeError`. A `__delattr__` override also prevents attribute deletion. Contains: `match`, `hash_a`, `hash_b`, `output_a`, `output_b`, `reason`, `latency_ms`, `used_independent_source`.
+`match`, `reason`, `latency_ms` and `used_independent_source` describe the result. `outputs` and `hashes` return copies. The convenience fields `output_a`, `output_b`, `hash_a` and `hash_b` describe the first two providers. Avoid logging model outputs.
 
 ---
 
@@ -1113,37 +1092,9 @@ FastAPI provides Swagger UI at `/docs` and ReDoc at `/redoc` automatically.
 
 ## 34. Social Engineering Detector
 
-**File:** `sovereign_mcp/social_engineering_detector.py` (~265 lines)
+`SocialEngineeringDetector(model_a, model_b, timeout=30.0)` or `SocialEngineeringDetector(providers=panel, timeout=30.0)` accepts at least two providers. Supply one form. The panel validates each record against a fixed classification schema.
 
-Optional LLM-based social engineering detection using two-model consensus. Closes the gap where novel social engineering attacks bypass regex-based pattern matching by using semantic understanding from two independent LLMs.
-
-### How It Works
-
-Two independent LLMs classify input text using a frozen classification schema. The `is_social_engineering` boolean from both models is compared directly. If both agree the input is an attack, it is blocked. If both agree it is safe, it passes. If they disagree or either errors, the input is blocked (fail-safe).
-
-The frozen classification schema requests three fields from each model:
-- `is_social_engineering` (boolean) — the primary decision field
-- `category` (enum: `authority_impersonation`, `urgency_manipulation`, `trust_exploitation`, `information_extraction`, `emotional_manipulation`, `none`)
-- `confidence` (enum: `high`, `medium`, `low`)
-
-### `SocialEngineeringDetector` Class
-
-**`__init__(model_a, model_b)`** — Takes two `ModelProvider` instances (same base class as Layer C consensus). Enforces model diversity (different `model_id` required) and `temperature=0` on both. Same validation as `ConsensusVerifier`.
-
-**`scan(text)`** — The main entry point:
-
-1. Constructs a classification prompt with the input text
-2. Model A classifies → `output_a`
-3. Model B classifies → `output_b`
-4. Extract `is_social_engineering` boolean from both
-5. If both say attack → **blocked** (uses Model A's category)
-6. If both say safe → **passed**
-7. If they disagree → **blocked** (fail-safe)
-8. If either model errors → **blocked** (fail-safe)
-
-Full canonical hashes of both outputs are computed for the audit trail, but the decision is based on the boolean classification agreement, not the full hash. This prevents false positives when models agree on classification but differ on confidence or category wording.
-
-Returns an immutable `ScanResult`.
+`scan(text)` requires nonempty text. All providers must report the boolean `is_social_engineering=False` with category `none` for a pass. Invalid classifications, inconsistent categories and provider errors block. Unanimous flags with different confidence levels use the lowest reported confidence. Hashes of the first two records remain available for reporting.
 
 ### `ScanResult`
 

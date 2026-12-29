@@ -168,10 +168,10 @@ static int check_protection(void *ptr, size_t size) {
 static void FrozenBuffer_dealloc(FrozenBufferObject *self) {
     if (self->data) {
         /* Secure wipe: temporarily re-enable write, zero, then free */
-        if (self->is_protected) {
-            unprotect_page(self->data, self->alloc_size);
+        /* Never write to a page if the OS denied the permission change. */
+        if (!self->is_protected || unprotect_page(self->data, self->alloc_size) == 0) {
+            secure_wipe(self->data, self->alloc_size);
         }
-        secure_wipe(self->data, self->alloc_size);
         free_page(self->data, self->alloc_size);
         self->data = NULL;
     }
@@ -344,7 +344,10 @@ static PyObject *frozen_memory_destroy(PyObject *self, PyObject *args) {
      * 3. Free the page
      */
     if (buf->is_protected) {
-        unprotect_page(buf->data, buf->alloc_size);
+        if (unprotect_page(buf->data, buf->alloc_size) != 0) {
+            PyErr_SetString(PyExc_OSError, "Cannot wipe a read-only buffer.");
+            return NULL;
+        }
         buf->is_protected = 0;
     }
     secure_wipe(buf->data, buf->alloc_size);

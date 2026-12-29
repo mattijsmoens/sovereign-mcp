@@ -86,3 +86,40 @@ def test_broken_context_resolver_never_dispatches():
     call, ran, _ = example(call_context=unavailable)
     blocked, text = call()
     assert blocked and not ran and "internal detail" not in text
+
+
+def test_required_memory_protection_checks_custom_gates_and_modes(monkeypatch):
+    from sovereign_mcp import hardware_protection as memory
+
+    monkeypatch.setattr(memory, "is_available", lambda: False)
+    registry = ToolRegistry()
+    registry.register_tool("read", "Read", {}, {})
+    gate = OutputGate(registry.freeze())
+    with pytest.raises(ValueError, match="protected registry"):
+        sovereign_server("fixture", gate=gate, require_memory_protection=True)
+    with pytest.raises(ValueError, match="enforcing gate"):
+        sovereign_server("fixture", on_decline="log", require_memory_protection=True)
+    with pytest.raises(TypeError, match="boolean"):
+        sovereign_server("fixture", require_memory_protection="yes")
+
+
+def test_required_memory_protection_is_used_during_lazy_discovery(monkeypatch):
+    from sovereign_mcp import hardware_protection as memory
+
+    server = sovereign_server("fixture", require_memory_protection=True)
+    ran = []
+
+    @server.tool()
+    def read(item: int) -> str:
+        """Read a fixture value."""
+        ran.append(item)
+        return "ready"
+
+    with monkeypatch.context() as override:
+        override.setattr(memory, "is_available", lambda: False)
+        with pytest.raises(RuntimeError, match="Required registry"):
+            anyio.run(lambda: invoke_tool(server, "read", {"item": 1}))
+        assert ran == []
+    if memory.is_available():
+        blocked, _ = anyio.run(lambda: invoke_tool(server, "read", {"item": 1}))
+        assert not blocked and ran == [1]

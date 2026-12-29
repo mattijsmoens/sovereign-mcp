@@ -12,13 +12,40 @@ becomes immutable. This is Phase 1 of the architecture.
 
 import copy
 from types import MappingProxyType
-import hashlib
 import hmac
-import json
 import logging
 from sovereign_mcp.frozen_namespace import freeze_tool_definition, compute_hash, effective_definition
 
 logger = logging.getLogger(__name__)
+
+
+def _protect_definitions(tools, required):
+    """Keep a protected copy of the exact JSON used for each tool baseline."""
+    if type(required) is not bool:
+        raise TypeError("require_memory_protection must be a boolean")
+    try:
+        from sovereign_mcp import hardware_protection as memory
+
+        if not memory.is_available():
+            raise RuntimeError("No memory protection backend")
+        pages = {name: memory.freeze(tool.CANONICAL_JSON.encode("utf-8"))
+                 for name, tool in tools.items()}
+
+        def check(name, current):
+            # The allocated page is kept alive by this closure. The backend
+            # releases it with the last reference. Never expose a mutable handle.
+            page = pages[name]
+            return (memory.is_protected(page) is True and
+                    hmac.compare_digest(page.data, current.encode("utf-8")))
+
+        if not all(check(name, tool.CANONICAL_JSON) for name, tool in tools.items()):
+            raise RuntimeError("Registry page protection did not verify")
+        return memory.BACKEND, check
+    except (ImportError, OSError, RuntimeError, MemoryError, AttributeError) as exc:
+        if required:
+            raise RuntimeError("Required registry memory protection unavailable") from exc
+        logger.warning("[ToolRegistry] Using Python-only protection for this registry")
+        return "python_only", None
 
 
 class ToolRegistry:
@@ -39,7 +66,7 @@ class ToolRegistry:
 
         # After freeze:
         tool = frozen.get_tool("get_weather")
-        is_valid = frozen.verify_integrity("get_weather")
+        is_valid, reason = frozen.verify_tool_integrity("get_weather")
     """
 
     def __init__(self):
@@ -106,13 +133,14 @@ class ToolRegistry:
                                for k, v in self._staging[name].items()}
         logger.info(f"[ToolRegistry] Tool '{name}' staged for registration.")
 
-    def freeze(self):
+    def freeze(self, *, require_memory_protection=False):
         """
         Freeze all staged tool definitions.
 
         Creates FrozenNamespace classes for each tool, computes SHA-256
-        hashes, and seals the registry. After this call, no modifications
-        are possible.
+        hashes and attempts to store exact baselines in read-only pages.
+        Use require_memory_protection=True to refuse a Python-only registry.
+        A failed freeze leaves staging intact so the caller can retry.
 
         Returns:
             FrozenRegistry: An immutable registry of all frozen tools.
@@ -125,20 +153,16 @@ class ToolRegistry:
         if not self._staging:
             raise RuntimeError("No tools registered. Register at least one tool before freezing.")
 
-        # Freeze each tool definition
-        for name, kwargs in self._staging.items():
-            frozen_tool = freeze_tool_definition(**kwargs)
-            self._frozen_tools[name] = frozen_tool
-
-        # Compute aggregate hash over all individual hashes (sorted by name)
-        sorted_hashes = []
-        for name in sorted(self._frozen_tools.keys()):
-            tool = self._frozen_tools[name]
-            sorted_hashes.append(f"{name}:{tool.DEFINITION_HASH}")
-        aggregate_data = "|".join(sorted_hashes)
-        self._aggregate_hash = compute_hash(aggregate_data)
-
-        # Seal the registry
+        # Do not publish a partially constructed registry on a failed freeze.
+        tools = {name: freeze_tool_definition(**kwargs) for name, kwargs in self._staging.items()}
+        aggregate = compute_hash("|".join(
+            f"{name}:{tools[name].DEFINITION_HASH}" for name in sorted(tools)
+        ))
+        registry = FrozenRegistry(
+            tools, aggregate, require_memory_protection=require_memory_protection,
+        )
+        self._frozen_tools = tools
+        self._aggregate_hash = aggregate
         self._frozen = True
         self._staging = {}  # Clear staging area
 
@@ -148,7 +172,7 @@ class ToolRegistry:
             f"Aggregate hash: {self._aggregate_hash[:16]}..."
         )
 
-        return FrozenRegistry(self._frozen_tools, self._aggregate_hash)
+        return registry
 
 
 class FrozenRegistry:
@@ -162,9 +186,13 @@ class FrozenRegistry:
     __setattr__/__delattr__ to prevent mutation after initialization.
     """
 
-    __slots__ = ("_tools", "_aggregate_hash", "_tool_names", "_init_done", "_sources", "_digests")
+    __slots__ = ("_tools", "_aggregate_hash", "_tool_names", "_init_done", "_sources",
+                 "_digests", "_memory_backend", "_check_page")
 
-    def __init__(self, frozen_tools, aggregate_hash):
+    def __init__(self, frozen_tools, aggregate_hash, *, require_memory_protection=False):
+        backend, check = _protect_definitions(frozen_tools, require_memory_protection)
+        object.__setattr__(self, "_memory_backend", backend)
+        object.__setattr__(self, "_check_page", check)
         # Use object.__setattr__ during init to bypass our frozen __setattr__
         object.__setattr__(self, "_tools", MappingProxyType(dict(frozen_tools)))
         object.__setattr__(self, "_sources", MappingProxyType({
@@ -194,6 +222,18 @@ class FrozenRegistry:
     def tool_names(self):
         """Tuple of registered tool names (sorted)."""
         return self._tool_names
+
+    @property
+    def memory_backend(self):
+        """Backend selected for this registry, including python_only."""
+        return self._memory_backend
+
+    @property
+    def memory_protected(self):
+        """Check all sealed pages. Normal request checks inspect only the selected tool."""
+        if self._check_page is None or not self._tool_names:
+            return False
+        return all(self.verify_tool_integrity(name)[0] for name in self._tool_names)
 
     @property
     def aggregate_hash(self):
@@ -240,6 +280,13 @@ class FrozenRegistry:
         tool = self.get_tool(name)
         try:
             actual = effective_definition(tool)
+            if self._memory_backend != "python_only":
+                try:
+                    if self._check_page(name, actual) is not True:
+                        return False, "Registry memory protection check failed."
+                except Exception:
+                    # An active seal must never downgrade silently during use.
+                    return False, "Registry memory protection unavailable."
             if (tool.TOOL_NAME == name
                     and actual == tool.CANONICAL_JSON
                     and hmac.compare_digest(compute_hash(actual), self._digests[name])

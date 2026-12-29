@@ -99,6 +99,16 @@ class OutputGate:
                 f"pii_policy must be 'block', 'warn' or 'off'. Got: {pii_policy}")
         self._pii_policy = pii_policy
 
+    @property
+    def memory_backend(self):
+        """Registry backend selected at freeze time."""
+        return self._registry.memory_backend
+
+    @property
+    def memory_protected(self):
+        """Current status of the registry's protected definition pages."""
+        return self._registry.memory_protected
+
     def _domain_checks(self, tool):
         if self._domain_checker is not None:
             yield self._domain_checker

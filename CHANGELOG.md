@@ -4,6 +4,11 @@ All notable changes to sovereign-mcp are documented here.
 
 ## Unreleased
 
+- Check serialized tool definitions against read-only memory pages where available. Require protection explicitly with `require_memory_protection=True`. Expose live checks and the selected backend on the gate and registry.
+- Seal native package manifests after compilation. Verify both native and portable distributions and preserve in-place developer builds.
+- Validate the entire model panel under a shared deadline. Reject malformed or disputed classifications. Preserve the legacy two-model API.
+- Protect local audit appends across processes. Link optional request IDs and refuse inconsistent log heads.
+
 - Enforce approval thresholds, rate limits and trusted caller context before dispatch. Review complete requests and consume each approval once.
 - Distinguish input refusals from withheld outputs. Check companion text and structured data in the SDK adapter.
 - Validate effective frozen definitions and restore a matching registry from a rollback snapshot. Support independent callable verification sources.

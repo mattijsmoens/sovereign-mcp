@@ -171,3 +171,26 @@ jobs:
           assert 'requests' not in sys.modules, 'requests imported at package import time'
           print('core import is stdlib-only')
           "
+
+  native-wheel:
+    name: Native wheel integrity and registry pages
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: python -m pip install build
+      - run: python -m build --wheel
+      - run: python verify_dist.py dist/*.whl
+      - name: Require the native backend in an isolated installation
+        run: |
+          python -m pip install --no-deps dist/*.whl
+          python -I -c "
+          from sovereign_mcp import ToolRegistry, OutputGate
+          r = ToolRegistry()
+          r.register_tool('notes', 'Read notes', {}, {})
+          g = OutputGate(r.freeze(require_memory_protection=True))
+          assert g.memory_backend == 'c_extension' and g.memory_protected
+          assert g.verify_call('notes', {}).accepted
+          "

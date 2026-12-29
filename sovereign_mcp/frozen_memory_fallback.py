@@ -266,7 +266,7 @@ def is_protected(buffer):
         mbi = MEMORY_BASIC_INFORMATION()
         result = _VirtualQuery(buffer._ptr, ctypes.byref(mbi), ctypes.sizeof(mbi))
         if result == 0:
-            return buffer._is_protected
+            return False
         return mbi.Protect == PAGE_READONLY
     else:
         # M-16: Query /proc/self/maps on Linux for actual page permissions
@@ -306,10 +306,12 @@ def destroy(buffer):
     if buffer._is_protected:
         if _is_windows:
             old_protect = ctypes.c_ulong()
-            _VirtualProtect(buffer._ptr, buffer._alloc_size,
-                           PAGE_READWRITE, ctypes.byref(old_protect))
+            writable = bool(_VirtualProtect(buffer._ptr, buffer._alloc_size,
+                                            PAGE_READWRITE, ctypes.byref(old_protect)))
         else:
-            _mprotect(buffer._ptr, buffer._alloc_size, PROT_READ | PROT_WRITE)
+            writable = _mprotect(buffer._ptr, buffer._alloc_size, PROT_READ | PROT_WRITE) == 0
+        if not writable:
+            raise OSError("Cannot wipe a read-only buffer.")
         buffer._is_protected = False
 
     # Secure wipe
