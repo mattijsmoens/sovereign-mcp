@@ -36,6 +36,7 @@ classifiers = [
 ]
 
 [project.optional-dependencies]
+providers = ["requests>=2.32"]
 sidecar = ["fastapi>=0.100.0", "uvicorn>=0.20.0"]
 # Protect a server built on the official MCP SDK:
 #   pip install "sovereign-mcp[mcp]"
